@@ -56,8 +56,9 @@ public abstract class AiTaskHandler extends AbstractHandler {
 
         String prepared = (textIsInstruction() || !policy.isMaskLiterals())
             ? text : SqlRedactor.mask(text);
-        String schema = SchemaContextBuilder.buildSchemaText(snapshot,
-            policy.getMaxContextChars());
+        String schema = service.isSendSchema()
+            ? SchemaContextBuilder.buildSchemaText(snapshot, policy.getMaxContextChars())
+            : "";
         String prompt = textIsInstruction()
             ? PromptFactory.build(task(), schema, null, prepared)
             : PromptFactory.build(task(), schema, prepared, null);

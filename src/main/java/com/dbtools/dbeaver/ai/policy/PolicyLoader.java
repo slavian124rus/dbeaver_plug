@@ -109,7 +109,8 @@ public final class PolicyLoader {
             boolOf(props, "ai.mask.literals", true),
             boolOf(props, "ai.allow.data.samples", false),
             trim(props.getProperty("ai.audit.log")),
-            trim(props.getProperty("ai.system.prompt")));
+            trim(props.getProperty("ai.system.prompt")),
+            boolOf(props, "ai.allow.insecure.loopback", false));
 
         List<String> problems = policy.validate();
         if (!problems.isEmpty()) {

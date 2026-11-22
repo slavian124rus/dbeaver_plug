@@ -1,6 +1,7 @@
 ﻿param(
     [string]$DbeaverHome = 'C:\Program Files\DBeaver',
-    [string]$Version = '1.0.0',
+    [string]$Version = '1.1.0',
+    [string]$JarPath = '',
     [switch]$Portable,
     [switch]$BundlesInfo,
     [switch]$Lazy
@@ -10,7 +11,14 @@
 #  - если p2-reconciler.dropins стартует (started=true) -> достаточно dropins;
 #  - иначе (типично для DBeaver 25.x, установленного .exe) -> plugins/ + bundles.info.
 $ErrorActionPreference = 'Stop'
-$jar = Join-Path $PSScriptRoot "dist\com.dbtools.dbeaver.ai_$Version.jar"
+if ($JarPath -ne '') {
+    $jar = $JarPath
+    $Version = [regex]::Match((Split-Path $jar -Leaf),
+        'com\.dbtools\.dbeaver\.ai_([0-9\.]+)\.jar').Groups[1].Value
+    if (-not $Version) { throw "Не удалось определить версию из имени файла: $jar" }
+} else {
+    $jar = Join-Path $PSScriptRoot "dist\com.dbtools.dbeaver.ai_$Version.jar"
+}
 if (-not (Test-Path $jar)) { throw "Сначала .\build.ps1 — нет файла $jar" }
 
 if ($Portable) {
@@ -49,6 +57,18 @@ if ($reconcilerActive -and -not $BundlesInfo) {
     }
 
     Copy-Item $jar (Join-Path $target 'plugins') -Force
+
+    # убираем предыдущие версии плагина, чтобы не грузились две сразу
+    Get-ChildItem (Join-Path $target 'plugins') -Filter 'com.dbtools.dbeaver.ai_*.jar' |
+        Where-Object { $_.Name -ne (Split-Path $jar -Leaf) } |
+        ForEach-Object {
+            try {
+                Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop
+                Write-Host "удалена старая версия: $($_.Name)"
+            } catch {
+                Write-Host "не удалось удалить старую версию $($_.Name): $($_.Exception.Message)"
+            }
+        }
 
     # started=true -> бандл стартует при запуске и пишет в .log состояние политики.
     # -Lazy -> started=false (как у большинства UI-бандлов DBeaver).

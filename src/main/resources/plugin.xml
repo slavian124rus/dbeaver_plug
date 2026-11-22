@@ -9,10 +9,17 @@
             restorable="true"/>
    </extension>
 
+   <extension point="org.eclipse.ui.preferencePages">
+      <page id="com.dbtools.dbeaver.ai.prefs.page"
+            name="AI Assistant"
+            class="com.dbtools.dbeaver.ai.ui.AiPreferencePage"/>
+   </extension>
+
    <extension point="org.eclipse.ui.commands">
       <command id="com.dbtools.dbeaver.ai.cmd.explain" name="AI: объяснить запрос"/>
       <command id="com.dbtools.dbeaver.ai.cmd.generate" name="AI: сгенерировать SQL"/>
       <command id="com.dbtools.dbeaver.ai.cmd.fix" name="AI: исправить запрос"/>
+      <command id="com.dbtools.dbeaver.ai.cmd.rewrite" name="AI: изменить выделенный фрагмент"/>
    </extension>
 
    <extension point="org.eclipse.ui.handlers">
@@ -22,6 +29,8 @@
                class="com.dbtools.dbeaver.ai.handlers.GenerateSqlHandler"/>
       <handler commandId="com.dbtools.dbeaver.ai.cmd.fix"
                class="com.dbtools.dbeaver.ai.handlers.FixQueryHandler"/>
+      <handler commandId="com.dbtools.dbeaver.ai.cmd.rewrite"
+               class="com.dbtools.dbeaver.ai.handlers.RewriteSelectionHandler"/>
    </extension>
 
    <extension point="org.eclipse.ui.menus">
@@ -51,6 +60,14 @@
                </with>
             </visibleWhen>
          </command>
+         <command commandId="com.dbtools.dbeaver.ai.cmd.rewrite"
+                  label="AI: изменить выделенный фрагмент..." style="push">
+            <visibleWhen checkEnabled="false">
+               <with variable="activeEditor">
+                  <instanceof value="org.jkiss.dbeaver.ui.editors.sql.SQLEditor"/>
+               </with>
+            </visibleWhen>
+         </command>
       </menuContribution>
 
       <menuContribution locationURI="menu:window?after=additions">
@@ -59,6 +76,12 @@
                   style="push">
             <parameter name="org.eclipse.ui.views.showView.viewId"
                        value="com.dbtools.dbeaver.ai.view.chat"/>
+         </command>
+         <command commandId="org.eclipse.ui.preferences.preferencesDialog"
+                  label="AI Assistant: настройки"
+                  style="push">
+            <parameter name="org.eclipse.ui.preferences.preferencesDialog.page"
+                       value="com.dbtools.dbeaver.ai.prefs.page"/>
          </command>
       </menuContribution>
 

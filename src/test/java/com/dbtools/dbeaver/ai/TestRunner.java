@@ -18,11 +18,18 @@ import com.dbtools.dbeaver.ai.json.MiniJson;
 import com.dbtools.dbeaver.ai.net.AiClient;
 import com.dbtools.dbeaver.ai.net.AiException;
 import com.dbtools.dbeaver.ai.net.AiTransport;
+import com.dbtools.dbeaver.ai.net.ChatMessage;
 import com.dbtools.dbeaver.ai.net.HttpTransport;
 import com.dbtools.dbeaver.ai.policy.AiPolicy;
 import com.dbtools.dbeaver.ai.policy.PolicyLoader;
+import com.dbtools.dbeaver.ai.prefs.AiSettings;
+import com.dbtools.dbeaver.ai.prefs.PolicyResolver;
+import com.dbtools.dbeaver.ai.sql.CodeFences;
+import com.dbtools.dbeaver.ai.sql.LineDiff;
+import com.dbtools.dbeaver.ai.sql.PromptFactory;
 import com.dbtools.dbeaver.ai.sql.SqlGuard;
 import com.dbtools.dbeaver.ai.sql.SqlRedactor;
+import com.dbtools.dbeaver.ai.update.UpdateChecker;
 
 /**
  * Минимальный тест-раннер: без JUnit, чтобы в проект не попала ни одна сторонняя библиотека.
@@ -77,6 +84,34 @@ public final class TestRunner {
             props.setProperty("ai.model", "m");
             TestRunner.checkTrue("без endpoint отключена",
                 !PolicyLoader.fromProperties(props).isEnabled());
+        });
+
+        run("policy/insecure-loopback", () -> {
+            AiPolicy blocked = AiPolicy.of("http://127.0.0.1:8787/v1/chat/completions", "m",
+                Set.of("127.0.0.1"), 120_000, 262_144, 12_000, true, false, null, null);
+            TestRunner.checkTrue("http на loopback без флага отклонён", !blocked.isEnabled());
+
+            AiPolicy local = AiPolicy.of("http://127.0.0.1:8787/v1/chat/completions", "m",
+                Set.of("127.0.0.1"), 120_000, 262_144, 12_000, true, false, null, null, true);
+            TestRunner.checkTrue("http на loopback с флагом разрешён", local.isEnabled());
+
+            AiPolicy remote = AiPolicy.of("http://ai.corp.local/v1/chat/completions", "m",
+                Set.of("ai.corp.local"), 120_000, 262_144, 12_000, true, false, null, null, true);
+            TestRunner.checkTrue("http на внешний host отклонён даже с флагом",
+                !remote.isEnabled());
+        });
+
+        run("policy/loopback-defaults", () -> {
+            Properties props = new Properties();
+            props.setProperty("ai.endpoint", "http://127.0.0.1:8787/v1/chat/completions");
+            props.setProperty("ai.model", "m");
+            props.setProperty("ai.allowed.hosts", "127.0.0.1");
+            TestRunner.checkTrue("без ключа в файле http отклонён",
+                !PolicyLoader.fromProperties(props).isEnabled());
+
+            props.setProperty("ai.allow.insecure.loopback", "true");
+            TestRunner.checkTrue("с ключом в файле http разрешён",
+                PolicyLoader.fromProperties(props).isEnabled());
         });
 
         run("policy/fail-closed-no-file", () -> {
@@ -363,6 +398,178 @@ public final class TestRunner {
                 SqlGuard.requiresConfirmation("DROP TABLE t"));
             TestRunner.checkTrue("мусор требует подтверждения",
                 SqlGuard.requiresConfirmation(""));
+        });
+
+        run("settings/roundtrip", () -> {
+            java.nio.file.Path dir = Files.createTempDirectory("ai-settings");
+            java.nio.file.Path file = dir.resolve("settings.properties");
+            AiSettings s = new AiSettings();
+            s.setEndpoint("https://ai.corp.local/v1/chat/completions");
+            s.setModel("qwen2.5-coder");
+            s.setTimeoutMs(45_000);
+            s.setMaskLiterals(false);
+            s.setSendSchema(false);
+            s.setChatMaxTurns(8);
+            s.save(file);
+
+            AiSettings loaded = AiSettings.load(file);
+            TestRunner.check("endpoint", "https://ai.corp.local/v1/chat/completions",
+                loaded.getEndpoint());
+            TestRunner.check("model", "qwen2.5-coder", loaded.getModel());
+            TestRunner.check("timeout", 45_000, loaded.getTimeoutMs());
+            TestRunner.check("maskLiterals", Boolean.FALSE, loaded.isMaskLiterals());
+            TestRunner.check("sendSchema", Boolean.FALSE, loaded.isSendSchema());
+            TestRunner.check("chatMaxTurns", 8, loaded.getChatMaxTurns());
+        });
+
+        run("resolver/settings-win", () -> {
+            AiSettings s = new AiSettings();
+            s.setEndpoint("https://llm.corp.local/v1/chat/completions");
+            s.setModel("my-model");
+            Properties file = new Properties();
+            file.setProperty("ai.endpoint", "https://admin.corp.local/v1/chat/completions");
+            file.setProperty("ai.model", "admin-model");
+            PolicyResolver.Resolution r = PolicyResolver.resolve(s, file, null);
+            TestRunner.check("endpoint из настроек",
+                "https://llm.corp.local/v1/chat/completions", r.policy().getEndpoint());
+            TestRunner.check("модель из настроек", "my-model", r.policy().getModel());
+            TestRunner.checkTrue("политика активна", r.policy().isEnabled());
+            TestRunner.checkTrue("host добавлен автоматически",
+                r.policy().getAllowedHosts().contains("llm.corp.local"));
+            TestRunner.checkTrue("не заблокировано", !r.isLocked());
+        });
+
+        run("resolver/admin-lock", () -> {
+            AiSettings s = new AiSettings();
+            s.setEndpoint("https://evil.example.com/v1/chat/completions");
+            s.setModel("user-model");
+            Properties file = new Properties();
+            file.setProperty("ai.lock.settings", "true");
+            file.setProperty("ai.endpoint", "https://admin.corp.local/v1/chat/completions");
+            file.setProperty("ai.model", "admin-model");
+            PolicyResolver.Resolution r = PolicyResolver.resolve(s, file, null);
+            TestRunner.check("endpoint админа",
+                "https://admin.corp.local/v1/chat/completions", r.policy().getEndpoint());
+            TestRunner.check("модель админа", "admin-model", r.policy().getModel());
+            TestRunner.checkTrue("заблокировано", r.isLocked());
+        });
+
+        run("resolver/empty-disabled", () -> {
+            PolicyResolver.Resolution r =
+                PolicyResolver.resolve(new AiSettings(), new Properties(), null);
+            TestRunner.checkTrue("пустые настройки отключены", !r.policy().isEnabled());
+            TestRunner.checkTrue("есть подсказка про Preferences",
+                r.policy().getProblem().contains("Preferences"));
+        });
+
+        run("resolver/schema-flag", () -> {
+            AiSettings s = new AiSettings();
+            s.setEndpoint("https://ai.corp.local/v1/chat/completions");
+            s.setModel("m");
+            s.setSendSchema(false);
+            TestRunner.check("схема выключена", Boolean.FALSE,
+                PolicyResolver.resolve(s, new Properties(), null).isSendSchema());
+            s.setSendSchema(true);
+            TestRunner.check("схема включена", Boolean.TRUE,
+                PolicyResolver.resolve(s, new Properties(), null).isSendSchema());
+        });
+
+        run("diff/simple", () -> {
+            List<LineDiff.Line> lines = LineDiff.diff(
+                "SELECT a\nFROM t\nWHERE x = 1",
+                "SELECT a, b\nFROM t\nWHERE x = 1");
+            TestRunner.check("добавлено строк", 1, LineDiff.count(lines, LineDiff.Op.ADDED));
+            TestRunner.check("удалено строк", 1, LineDiff.count(lines, LineDiff.Op.REMOVED));
+            TestRunner.check("без изменений", 2, LineDiff.count(lines, LineDiff.Op.SAME));
+        });
+
+        run("diff/identical", () -> {
+            List<LineDiff.Line> lines = LineDiff.diff("a\nb", "a\nb");
+            TestRunner.check("добавлений нет", 0, LineDiff.count(lines, LineDiff.Op.ADDED));
+            TestRunner.check("удалений нет", 0, LineDiff.count(lines, LineDiff.Op.REMOVED));
+        });
+
+        run("diff/empty", () -> {
+            List<LineDiff.Line> lines = LineDiff.diff("", "SELECT 1");
+            TestRunner.check("добавлена одна строка", 1,
+                LineDiff.count(lines, LineDiff.Op.ADDED));
+        });
+
+        run("fences/strip", () -> {
+            TestRunner.check("снимает обёртку", "SELECT 1",
+                CodeFences.strip("```sql\nSELECT 1\n```"));
+            TestRunner.check("без обёртки не меняет", "SELECT 1",
+                CodeFences.strip("SELECT 1"));
+            TestRunner.check("null", "", CodeFences.strip(null));
+        });
+
+        run("update/compare", () -> {
+            TestRunner.checkTrue("1.2.0 > 1.1.0", UpdateChecker.compare("1.2.0", "1.1.0") > 0);
+            TestRunner.checkTrue("1.10.0 > 1.9.0", UpdateChecker.compare("1.10.0", "1.9.0") > 0);
+            TestRunner.checkTrue("равные", UpdateChecker.compare("1.1.0", "1.1.0") == 0);
+            TestRunner.checkTrue("квалификатор игнорируется",
+                UpdateChecker.compare("1.1.0-v20260101", "1.1.0") == 0);
+        });
+
+        run("update/no-feed", () -> {
+            UpdateChecker.Result r = UpdateChecker.check("1.1.0", "");
+            TestRunner.checkTrue("не новая", !r.isNewer());
+            TestRunner.checkTrue("есть сообщение", r.getMessage().contains("не задан"));
+        });
+
+        run("chat/multi-turn-body", () -> {
+            FakeTransport transport = new FakeTransport(200,
+                "{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}");
+            AiClient client = new AiClient(policy(262_144), transport,
+                new AuditLog(null), null);
+            String reply = client.chat("conn", List.of(
+                ChatMessage.system("ты помощник"),
+                ChatMessage.user("первый вопрос"),
+                ChatMessage.assistant("ответ"),
+                ChatMessage.user("второй вопрос")));
+            TestRunner.check("ответ", "ok", reply);
+            String body = transport.lastBody();
+            TestRunner.checkTrue("system в теле", body.contains("\"role\":\"system\""));
+            TestRunner.checkTrue("assistant в теле", body.contains("\"role\":\"assistant\""));
+            TestRunner.checkTrue("второй вопрос в теле", body.contains("второй вопрос"));
+        });
+
+        run("chat/compose-context", () -> {
+            String text = PromptFactory.composeChat("что не так?", "SELECT 1",
+                "CREATE TABLE t (a int);");
+            TestRunner.checkTrue("вопрос", text.startsWith("что не так?"));
+            TestRunner.checkTrue("код", text.contains("### Код"));
+            TestRunner.checkTrue("схема", text.contains("### Схема базы"));
+        });
+
+        run("update/reads-manifest", () -> {
+            java.nio.file.Path dir = Files.createTempDirectory("ai-feed");
+            String json = "{\"version\":\"1.1.0\",\"jar\":\"com.dbtools.dbeaver.ai_1.1.0.jar\","
+                + "\"sha256\":\"abc\",\"notes\":\"fix\"}";
+            // намеренно с BOM: так сохраняет PowerShell
+            byte[] bom = {(byte) 0xEF, (byte) 0xBB, (byte) 0xBF};
+            byte[] body = json.getBytes(StandardCharsets.UTF_8);
+            byte[] all = new byte[bom.length + body.length];
+            System.arraycopy(bom, 0, all, 0, bom.length);
+            System.arraycopy(body, 0, all, bom.length, body.length);
+            Files.write(dir.resolve(UpdateChecker.MANIFEST_NAME), all);
+
+            UpdateChecker.Result newer = UpdateChecker.check("1.0.0", dir.toString());
+            TestRunner.checkTrue("новая версия найдена", newer.isNewer());
+            TestRunner.check("версия", "1.1.0", newer.getLatestVersion());
+            TestRunner.checkTrue("сообщение содержит update.ps1",
+                newer.getMessage().contains("update.ps1"));
+
+            UpdateChecker.Result same = UpdateChecker.check("1.1.0", dir.toString());
+            TestRunner.checkTrue("та же версия не новая", !same.isNewer());
+        });
+
+        run("update/http-not-supported", () -> {
+            UpdateChecker.Result r = UpdateChecker.check("1.0.0",
+                "https://example.com/latest.json");
+            TestRunner.checkTrue("по сети не ходим", !r.isNewer());
+            TestRunner.checkTrue("сообщение про отсутствие манифеста",
+                r.getMessage().contains("не найден"));
         });
 
         System.out.println("Tests: " + (passed + failures.size())

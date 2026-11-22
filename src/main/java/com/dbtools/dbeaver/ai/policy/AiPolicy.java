@@ -24,11 +24,12 @@ public final class AiPolicy {
     private final String auditLogPath;
     private final String systemPrompt;
     private final String problem;
+    private final boolean allowInsecureLoopback;
 
     private AiPolicy(String endpoint, String model, Set<String> allowedHosts, int timeoutMs,
                      int maxPayloadBytes, int maxContextChars, boolean maskLiterals,
                      boolean allowDataSamples, String auditLogPath, String systemPrompt,
-                     String problem) {
+                     String problem, boolean allowInsecureLoopback) {
         this.endpoint = endpoint;
         this.model = model;
         this.allowedHosts = Collections.unmodifiableSet(new LinkedHashSet<>(allowedHosts));
@@ -40,20 +41,31 @@ public final class AiPolicy {
         this.auditLogPath = auditLogPath;
         this.systemPrompt = systemPrompt;
         this.problem = problem;
+        this.allowInsecureLoopback = allowInsecureLoopback;
     }
 
     /** Политика отсутствует или невалидна: плагин только показывает причину. */
     public static AiPolicy disabled(String problem) {
         return new AiPolicy(null, null, Collections.emptySet(), 0, 0, 0, true, false,
-            null, null, problem);
+            null, null, problem, false);
     }
 
     public static AiPolicy of(String endpoint, String model, Set<String> allowedHosts,
                               int timeoutMs, int maxPayloadBytes, int maxContextChars,
                               boolean maskLiterals, boolean allowDataSamples,
                               String auditLogPath, String systemPrompt) {
+        return of(endpoint, model, allowedHosts, timeoutMs, maxPayloadBytes, maxContextChars,
+            maskLiterals, allowDataSamples, auditLogPath, systemPrompt, false);
+    }
+
+    public static AiPolicy of(String endpoint, String model, Set<String> allowedHosts,
+                              int timeoutMs, int maxPayloadBytes, int maxContextChars,
+                              boolean maskLiterals, boolean allowDataSamples,
+                              String auditLogPath, String systemPrompt,
+                              boolean allowInsecureLoopback) {
         return new AiPolicy(endpoint, model, allowedHosts, timeoutMs, maxPayloadBytes,
-            maxContextChars, maskLiterals, allowDataSamples, auditLogPath, systemPrompt, null);
+            maxContextChars, maskLiterals, allowDataSamples, auditLogPath, systemPrompt,
+            null, allowInsecureLoopback);
     }
 
     /**
@@ -73,7 +85,11 @@ public final class AiPolicy {
             return problems;
         }
         if (!"https".equalsIgnoreCase(uri.getScheme())) {
-            problems.add("ai.endpoint должен быть https, получено: " + uri.getScheme());
+            // http допустим только для loopback и только при явном флаге в политике
+            if (!("http".equalsIgnoreCase(uri.getScheme())
+                    && allowInsecureLoopback && isLoopbackHost(uri.getHost()))) {
+                problems.add("ai.endpoint должен быть https, получено: " + uri.getScheme());
+            }
         }
         String host = uri.getHost();
         if (host == null || host.isBlank()) {
@@ -94,6 +110,16 @@ public final class AiPolicy {
             problems.add("ai.max.context.chars меньше 512");
         }
         return problems;
+    }
+
+    /** true для 127.0.0.0/8, ::1 и localhost. */
+    static boolean isLoopbackHost(String host) {
+        if (host == null) {
+            return false;
+        }
+        String h = host.toLowerCase();
+        return "localhost".equals(h) || "::1".equals(h) || "[::1]".equals(h)
+            || h.startsWith("127.");
     }
 
     public boolean isEnabled() {
@@ -130,6 +156,11 @@ public final class AiPolicy {
 
     public boolean isAllowDataSamples() {
         return allowDataSamples;
+    }
+
+    /** Разрешён ли http для loopback (только для локальных проверок, по умолчанию false). */
+    public boolean isAllowInsecureLoopback() {
+        return allowInsecureLoopback;
     }
 
     public String getAuditLogPath() {

@@ -3,7 +3,7 @@ package com.dbtools.dbeaver.ai.sql;
 /** Собирает текст запроса к модели. Отдельно от клиента — чтобы можно было тестировать. */
 public final class PromptFactory {
 
-    public enum Task { EXPLAIN, GENERATE, FIX }
+    public enum Task { EXPLAIN, GENERATE, FIX, REWRITE }
 
     private PromptFactory() {
     }
@@ -24,6 +24,11 @@ public final class PromptFactory {
                 sb.append("Найди причину ошибки SQL и предложи исправленный запрос. ")
                   .append("Сначала одна строка с причиной, затем исправленный SQL.\n\n");
                 break;
+            case REWRITE:
+                sb.append("Перепиши SQL-фрагмент по заданию пользователя. ")
+                  .append("Верни ТОЛЬКО новый текст фрагмента, без пояснений, ")
+                  .append("без markdown-разметки и без обрамляющих ```.\n\n");
+                break;
             default:
                 break;
         }
@@ -36,6 +41,32 @@ public final class PromptFactory {
         if (userText != null && !userText.isBlank()) {
             sb.append("### Задание\n").append(userText).append('\n');
         }
+        return sb.toString();
+    }
+
+    /** Пользовательское сообщение чата: вопрос + необязательный код и схема. */
+    public static String composeChat(String question, String code, String schema) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(question == null ? "" : question).append('\n');
+        if (code != null && !code.isBlank()) {
+            sb.append("\n### Код\n").append(code).append('\n');
+        }
+        if (schema != null && !schema.isBlank()) {
+            sb.append("\n### Схема базы (только имена и типы)\n").append(schema).append('\n');
+        }
+        return sb.toString();
+    }
+
+    /** Промпт для правки выделенного фрагмента: на выходе — только новый код. */
+    public static String buildRewrite(String schemaText, String fragment, String instruction) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("Ты редактируешь SQL-код. Верни только новый текст фрагмента, ")
+          .append("без пояснений и без markdown.\n\n");
+        if (schemaText != null && !schemaText.isBlank()) {
+            sb.append("### Схема базы (только имена и типы)\n").append(schemaText).append('\n');
+        }
+        sb.append("### Текущий фрагмент\n").append(fragment == null ? "" : fragment).append('\n');
+        sb.append("### Что изменить\n").append(instruction == null ? "" : instruction).append('\n');
         return sb.toString();
     }
 }

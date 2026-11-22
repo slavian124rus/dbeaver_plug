@@ -15,24 +15,32 @@
 
 ## Статус реализации (2026-11-22)
 
-Плагин реализован в этом же репозитории по фазам 0–8. Автоматические проверки:
+Реализованы фазы 0–8 плана и доработки версии 1.1.0:
+
+| Возможность | Где |
+|---|---|
+| Адрес API и модель задаёт пользователь | `Window → Preferences → AI Assistant`, `prefs/AiSettings` |
+| Админский «замок» настроек | `ai.lock.settings=true` в файле политики |
+| Свободный чат (любой запрос) | вкладка AI Assistant, `AiChatView`, `AiClient.chat` |
+| Правка выделенного фрагмента с окном «до/после» | `RewriteSelectionHandler`, `DiffDialog`, `LineDiff` |
+| Обновления через сетевой диск/облако | `tools/publish.ps1`, `tools/update.ps1`, `UpdateChecker` |
+| Доказательство «нет доступа к данным» | `tools/check-no-data-access.ps1` |
+
+Автоматические проверки:
 
 | Проверка | Команда | Результат |
 |---|---|---|
 | Окружение | `.\tools\check-env.ps1` | `ENV OK` |
-| Сборка бандла | `.\build.ps1` | `BUILD OK (47 entries)` |
-| Тесты | `.\run-tests.ps1` | `Tests: 78, failed: 0` |
-| Резолв OSGi | `.\tools\check-bundle.ps1` | `imports checked: 47, gaps: 0` → `BUNDLE RESOLUTION OK` |
-| Релизный комплект | `.\package.ps1` | `PACKAGE OK` + SHA-256 |
-| Состав артефакта | `jar tf` | только `com/dbtools/**`, `META-INF/**`, `plugin.xml` |
-| Загрузка в DBeaver | `.metadata\.log` | `AI Assistant запущен: модель …, endpoint …` / `fail-closed: Файл политики не найден` |
+| Сборка бандла | `.\build.ps1` | `BUILD OK (66 entries)` |
+| Тесты | `.\run-tests.ps1` | `Tests: 129, failed: 0` |
+| Резолв OSGi | `.\tools\check-bundle.ps1` | `imports checked: 58, gaps: 0` |
+| Нет доступа к данным | `.\tools\check-no-data-access.ps1` | `NO DATA ACCESS OK` |
+| Публикация | `.\tools\publish.ps1 -Feed ...` | `PUBLISHED` + SHA-256 |
+| Обновление | `.\tools\update.ps1 -Feed ...` | заменяет jar и строку `bundles.info` |
+| Загрузка в DBeaver | `.metadata\.log` | `AI Assistant 1.1.0 запущен: … \| источник: настройки пользователя \| схема: да` |
 
-Проверено вживую (портативная копия DBeaver 25.0.4): бандл резолвится, активатор
-отрабатывает, политика читается из `%APPDATA%\DBTools\dbeaver-ai\`, без файла политики
-плагин уходит в fail-closed.
-
-Не проверено автоматически: открытие вкладки в GUI, обход схемы реальной БД,
-фактический вызов корпоративного шлюза — требуют действий в интерфейсе.
+Не проверено автоматически: клики в GUI (вкладка, окно «до/после»),
+обход схемы живой БД, фактический вызов корпоративного шлюза.
 
 ## Проверенное окружение (снято с рабочей машины 2026-11-22)
 

@@ -16,14 +16,18 @@ public final class EditorContext {
     private final DBPDataSourceContainer container;
     private final String sql;
     private final boolean selectionOnly;
+    private final int selectionOffset;
+    private final int selectionLength;
 
     private EditorContext(DBCExecutionContext executionContext,
                           DBPDataSourceContainer container, String sql,
-                          boolean selectionOnly) {
+                          boolean selectionOnly, int selectionOffset, int selectionLength) {
         this.executionContext = executionContext;
         this.container = container;
         this.sql = sql;
         this.selectionOnly = selectionOnly;
+        this.selectionOffset = selectionOffset;
+        this.selectionLength = selectionLength;
     }
 
     public static EditorContext from(IEditorPart editor) {
@@ -37,7 +41,49 @@ public final class EditorContext {
         }
         String selected = selectionText(editor);
         String sql = selected != null ? selected : documentText(editor);
-        return new EditorContext(executionContext, container, sql, selected != null);
+        int[] range = selectionRange(editor);
+        return new EditorContext(executionContext, container, sql, selected != null,
+            range[0], range[1]);
+    }
+
+    /** {offset, length} выделения; при отсутствии выделения length = 0. */
+    public static int[] selectionRange(IEditorPart editor) {
+        if (!(editor instanceof ITextEditor)) {
+            return new int[] {0, 0};
+        }
+        ITextEditor textEditor = (ITextEditor) editor;
+        if (textEditor.getSelectionProvider() == null) {
+            return new int[] {0, 0};
+        }
+        ISelection selection = textEditor.getSelectionProvider().getSelection();
+        if (selection instanceof ITextSelection) {
+            ITextSelection textSelection = (ITextSelection) selection;
+            if (textSelection.getLength() > 0) {
+                return new int[] {textSelection.getOffset(), textSelection.getLength()};
+            }
+        }
+        return new int[] {0, 0};
+    }
+
+    /**
+     * Заменяет фрагмент документа и выделяет новый текст.
+     * Вызывать только из UI-потока.
+     */
+    public static void replaceRange(IEditorPart editor, int offset, int length,
+                                    String newText) throws Exception {
+        if (!(editor instanceof ITextEditor)) {
+            throw new IllegalStateException("Активный редактор не поддерживает правку текста");
+        }
+        ITextEditor textEditor = (ITextEditor) editor;
+        IDocument document = textEditor.getDocumentProvider()
+            .getDocument(textEditor.getEditorInput());
+        if (document == null) {
+            throw new IllegalStateException("Не удалось получить документ редактора");
+        }
+        int safeOffset = Math.max(0, Math.min(offset, document.getLength()));
+        int safeLength = Math.max(0, Math.min(length, document.getLength() - safeOffset));
+        document.replace(safeOffset, safeLength, newText == null ? "" : newText);
+        textEditor.selectAndReveal(safeOffset, newText == null ? 0 : newText.length());
     }
 
     /** Выделенный фрагмент или null. */
@@ -84,6 +130,14 @@ public final class EditorContext {
 
     public boolean isSelectionOnly() {
         return selectionOnly;
+    }
+
+    public int getSelectionOffset() {
+        return selectionOffset;
+    }
+
+    public int getSelectionLength() {
+        return selectionLength;
     }
 
     public String getConnectionName() {

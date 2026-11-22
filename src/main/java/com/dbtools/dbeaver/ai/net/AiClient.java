@@ -38,13 +38,24 @@ public final class AiClient {
 
     public String complete(String connectionName, String systemPrompt, String userContent)
             throws AiException {
+        java.util.List<ChatMessage> messages = new java.util.ArrayList<>();
+        if (systemPrompt != null && !systemPrompt.isBlank()) {
+            messages.add(ChatMessage.system(systemPrompt));
+        }
+        messages.add(ChatMessage.user(userContent));
+        return chat(connectionName, messages);
+    }
+
+    /** Многоходовой запрос: история диалога целиком. */
+    public String chat(String connectionName, java.util.List<ChatMessage> messages)
+            throws AiException {
         if (!policy.isEnabled()) {
             throw new AiException("AI отключён: " + policy.getProblem());
         }
-        if (userContent == null || userContent.isBlank()) {
+        if (messages == null || messages.isEmpty()) {
             throw new AiException("Пустой запрос");
         }
-        String body = buildBody(systemPrompt, userContent);
+        String body = buildBody(messages);
         int size = body.getBytes(StandardCharsets.UTF_8).length;
         if (size > policy.getMaxPayloadBytes()) {
             throw new AiException("Запрос превышает лимит политики: " + size
@@ -72,16 +83,21 @@ public final class AiClient {
         }
     }
 
-    private String buildBody(String systemPrompt, String userContent) {
-        StringBuilder sb = new StringBuilder(userContent.length() + 512);
+    private String buildBody(java.util.List<ChatMessage> messages) {
+        StringBuilder sb = new StringBuilder(1024);
         sb.append("{\"model\":").append(MiniJson.quote(policy.getModel()));
         sb.append(",\"temperature\":0,\"stream\":false,\"messages\":[");
-        if (systemPrompt != null && !systemPrompt.isBlank()) {
-            sb.append("{\"role\":\"system\",\"content\":")
-              .append(MiniJson.quote(systemPrompt)).append("},");
+        boolean first = true;
+        for (ChatMessage message : messages) {
+            if (!first) {
+                sb.append(',');
+            }
+            first = false;
+            sb.append("{\"role\":").append(MiniJson.quote(message.getRole()))
+              .append(",\"content\":").append(MiniJson.quote(message.getContent()))
+              .append('}');
         }
-        sb.append("{\"role\":\"user\",\"content\":")
-          .append(MiniJson.quote(userContent)).append("}]}");
+        sb.append("]}");
         return sb.toString();
     }
 

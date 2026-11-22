@@ -16,11 +16,15 @@ public final class AiActivator implements BundleActivator {
     @Override
     public void start(BundleContext context) {
         try {
-            AiPolicy policy = AiService.getInstance().getPolicy();
+            AiService service = AiService.getInstance();
+            AiPolicy policy = service.getPolicy();
             String message = policy.isEnabled()
-                ? "AI Assistant запущен: модель " + policy.getModel()
-                    + ", endpoint " + policy.getEndpoint()
-                : "AI Assistant в режиме fail-closed: " + policy.getProblem();
+                ? "AI Assistant " + AiVersion.current() + " запущен: модель "
+                    + policy.getModel() + ", endpoint " + policy.getEndpoint()
+                    + " | источник: " + service.getResolution().source()
+                    + " | схема: " + (service.isSendSchema() ? "да" : "нет")
+                : "AI Assistant " + AiVersion.current() + " в режиме fail-closed: "
+                    + policy.getProblem();
             log(context, IStatus.INFO, message);
         } catch (Throwable t) {
             log(context, IStatus.ERROR, "AI Assistant не запустился: " + t);
