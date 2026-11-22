@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<?eclipse version="3.4"?>
+<plugin>
+
+   <extension point="org.eclipse.ui.views">
+      <view id="com.dbtools.dbeaver.ai.view.chat"
+            name="AI Assistant"
+            class="com.dbtools.dbeaver.ai.ui.AiChatView"
+            restorable="true"/>
+   </extension>
+
+   <extension point="org.eclipse.ui.commands">
+      <command id="com.dbtools.dbeaver.ai.cmd.explain" name="AI: объяснить запрос"/>
+      <command id="com.dbtools.dbeaver.ai.cmd.generate" name="AI: сгенерировать SQL"/>
+      <command id="com.dbtools.dbeaver.ai.cmd.fix" name="AI: исправить запрос"/>
+   </extension>
+
+   <extension point="org.eclipse.ui.handlers">
+      <handler commandId="com.dbtools.dbeaver.ai.cmd.explain"
+               class="com.dbtools.dbeaver.ai.handlers.ExplainQueryHandler"/>
+      <handler commandId="com.dbtools.dbeaver.ai.cmd.generate"
+               class="com.dbtools.dbeaver.ai.handlers.GenerateSqlHandler"/>
+      <handler commandId="com.dbtools.dbeaver.ai.cmd.fix"
+               class="com.dbtools.dbeaver.ai.handlers.FixQueryHandler"/>
+   </extension>
+
+   <extension point="org.eclipse.ui.menus">
+
+      <menuContribution locationURI="popup:org.eclipse.ui.popup.any?after=additions">
+         <command commandId="com.dbtools.dbeaver.ai.cmd.explain"
+                  label="AI: объяснить запрос" style="push">
+            <visibleWhen checkEnabled="false">
+               <with variable="activeEditor">
+                  <instanceof value="org.jkiss.dbeaver.ui.editors.sql.SQLEditor"/>
+               </with>
+            </visibleWhen>
+         </command>
+         <command commandId="com.dbtools.dbeaver.ai.cmd.generate"
+                  label="AI: сгенерировать SQL по описанию" style="push">
+            <visibleWhen checkEnabled="false">
+               <with variable="activeEditor">
+                  <instanceof value="org.jkiss.dbeaver.ui.editors.sql.SQLEditor"/>
+               </with>
+            </visibleWhen>
+         </command>
+         <command commandId="com.dbtools.dbeaver.ai.cmd.fix"
+                  label="AI: исправить запрос" style="push">
+            <visibleWhen checkEnabled="false">
+               <with variable="activeEditor">
+                  <instanceof value="org.jkiss.dbeaver.ui.editors.sql.SQLEditor"/>
+               </with>
+            </visibleWhen>
+         </command>
+      </menuContribution>
+
+      <menuContribution locationURI="menu:window?after=additions">
+         <command commandId="org.eclipse.ui.views.showView"
+                  label="AI Assistant"
+                  style="push">
+            <parameter name="org.eclipse.ui.views.showView.viewId"
+                       value="com.dbtools.dbeaver.ai.view.chat"/>
+         </command>
+      </menuContribution>
+
+   </extension>
+
+</plugin>

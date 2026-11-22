@@ -1,0 +1,147 @@
+package com.dbtools.dbeaver.ai.policy;
+
+import java.net.URI;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
+
+/**
+ * Неизменяемая политика использования AI. Задаётся администратором, из UI не редактируется.
+ * Если политика невалидна — плагин обязан работать в режиме disabled (никаких сетевых вызовов).
+ */
+public final class AiPolicy {
+
+    private final String endpoint;
+    private final String model;
+    private final Set<String> allowedHosts;
+    private final int timeoutMs;
+    private final int maxPayloadBytes;
+    private final int maxContextChars;
+    private final boolean maskLiterals;
+    private final boolean allowDataSamples;
+    private final String auditLogPath;
+    private final String systemPrompt;
+    private final String problem;
+
+    private AiPolicy(String endpoint, String model, Set<String> allowedHosts, int timeoutMs,
+                     int maxPayloadBytes, int maxContextChars, boolean maskLiterals,
+                     boolean allowDataSamples, String auditLogPath, String systemPrompt,
+                     String problem) {
+        this.endpoint = endpoint;
+        this.model = model;
+        this.allowedHosts = Collections.unmodifiableSet(new LinkedHashSet<>(allowedHosts));
+        this.timeoutMs = timeoutMs;
+        this.maxPayloadBytes = maxPayloadBytes;
+        this.maxContextChars = maxContextChars;
+        this.maskLiterals = maskLiterals;
+        this.allowDataSamples = allowDataSamples;
+        this.auditLogPath = auditLogPath;
+        this.systemPrompt = systemPrompt;
+        this.problem = problem;
+    }
+
+    /** Политика отсутствует или невалидна: плагин только показывает причину. */
+    public static AiPolicy disabled(String problem) {
+        return new AiPolicy(null, null, Collections.emptySet(), 0, 0, 0, true, false,
+            null, null, problem);
+    }
+
+    public static AiPolicy of(String endpoint, String model, Set<String> allowedHosts,
+                              int timeoutMs, int maxPayloadBytes, int maxContextChars,
+                              boolean maskLiterals, boolean allowDataSamples,
+                              String auditLogPath, String systemPrompt) {
+        return new AiPolicy(endpoint, model, allowedHosts, timeoutMs, maxPayloadBytes,
+            maxContextChars, maskLiterals, allowDataSamples, auditLogPath, systemPrompt, null);
+    }
+
+    /**
+     * Проверка инвариантов. Пустой список = политика пригодна к использованию.
+     */
+    public List<String> validate() {
+        List<String> problems = new ArrayList<>();
+        if (endpoint == null || endpoint.isBlank()) {
+            problems.add("не задан ai.endpoint");
+            return problems;
+        }
+        URI uri;
+        try {
+            uri = URI.create(endpoint);
+        } catch (IllegalArgumentException e) {
+            problems.add("ai.endpoint не является URL: " + endpoint);
+            return problems;
+        }
+        if (!"https".equalsIgnoreCase(uri.getScheme())) {
+            problems.add("ai.endpoint должен быть https, получено: " + uri.getScheme());
+        }
+        String host = uri.getHost();
+        if (host == null || host.isBlank()) {
+            problems.add("ai.endpoint без host");
+        } else if (!allowedHosts.contains(host.toLowerCase())) {
+            problems.add("host " + host + " отсутствует в ai.allowed.hosts");
+        }
+        if (model == null || model.isBlank()) {
+            problems.add("не задан ai.model");
+        }
+        if (timeoutMs < 1000) {
+            problems.add("ai.timeout.ms меньше 1000");
+        }
+        if (maxPayloadBytes < 1024) {
+            problems.add("ai.max.payload.bytes меньше 1024");
+        }
+        if (maxContextChars < 512) {
+            problems.add("ai.max.context.chars меньше 512");
+        }
+        return problems;
+    }
+
+    public boolean isEnabled() {
+        return problem == null && validate().isEmpty();
+    }
+
+    public String getEndpoint() {
+        return endpoint;
+    }
+
+    public String getModel() {
+        return model;
+    }
+
+    public Set<String> getAllowedHosts() {
+        return allowedHosts;
+    }
+
+    public int getTimeoutMs() {
+        return timeoutMs;
+    }
+
+    public int getMaxPayloadBytes() {
+        return maxPayloadBytes;
+    }
+
+    public int getMaxContextChars() {
+        return maxContextChars;
+    }
+
+    public boolean isMaskLiterals() {
+        return maskLiterals;
+    }
+
+    public boolean isAllowDataSamples() {
+        return allowDataSamples;
+    }
+
+    public String getAuditLogPath() {
+        return auditLogPath;
+    }
+
+    public String getSystemPrompt() {
+        return systemPrompt;
+    }
+
+    /** Причина, по которой политика отключена; null, если всё в порядке. */
+    public String getProblem() {
+        return problem;
+    }
+}

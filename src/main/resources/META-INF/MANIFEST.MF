@@ -1,0 +1,24 @@
+Manifest-Version: 1.0
+Bundle-ManifestVersion: 2
+Bundle-Name: DBTools AI Assistant for DBeaver
+Bundle-SymbolicName: com.dbtools.dbeaver.ai;singleton:=true
+Bundle-Version: 1.0.0
+Bundle-Vendor: DBTools
+Bundle-Activator: com.dbtools.dbeaver.ai.AiActivator
+Bundle-RequiredExecutionEnvironment: JavaSE-17
+Require-Capability: osgi.ee;filter:="(&(osgi.ee=JavaSE)(version=17))"
+Require-Bundle: org.jkiss.dbeaver.model,
+ org.jkiss.dbeaver.model.sql,
+ org.jkiss.dbeaver.ui,
+ org.jkiss.dbeaver.ui.editors.sql,
+ org.eclipse.core.commands,
+ org.eclipse.core.jobs,
+ org.eclipse.core.runtime,
+ org.eclipse.core.expressions,
+ org.eclipse.jface,
+ org.eclipse.jface.text,
+ org.eclipse.swt,
+ org.eclipse.ui,
+ org.eclipse.ui.editors,
+ org.eclipse.ui.workbench
+Bundle-ClassPath: .

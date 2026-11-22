@@ -1,0 +1,7 @@
+build/
+dist/
+*.jar
+!lib/*.jar
+.idea/
+.vscode/
+*.log
