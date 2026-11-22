@@ -35,4 +35,22 @@ public final class SecretStore {
         controller.setPrivateSecretValue(KEY, value);
         controller.flushChanges();
     }
+
+    /** Удаляет сохранённый ключ (значение заменяется пустым). */
+    public static void clearApiKey() throws DBException {
+        DBSSecretController controller = DBSSecretController.getGlobalSecretController();
+        if (controller == null) {
+            throw new DBException("Хранилище секретов DBeaver недоступно");
+        }
+        controller.setPrivateSecretValue(KEY, "");
+        controller.flushChanges();
+    }
+
+    /** Короткое представление ключа для интерфейса: «…abcd». */
+    public static String maskedTail(String key) {
+        if (key == null || key.isBlank()) {
+            return "не задан";
+        }
+        return key.length() <= 4 ? "****" : "…" + key.substring(key.length() - 4);
+    }
 }

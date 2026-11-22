@@ -36,6 +36,9 @@
 | R8 | бандл без активатора нечем проверить | нельзя доказать, что плагин реально загрузился | добавлен `AiActivator`: пишет в `.log` одну строку о состоянии политики |
 | R9 | `$bundlesInfo` и `[switch]$BundlesInfo` — одна переменная (PowerShell регистронезависим) | `Cannot convert value ... to type SwitchParameter` | локальная переменная переименована в `$infoFile` |
 | R10 | не хватало двух бандлов в `Require-Bundle` | компиляция проходила, OSGi-резолв упал бы | добавлены `org.eclipse.core.commands`, `org.eclipse.core.jobs`; добавлен `tools/check-bundle.ps1`, который сверяет все импорты с `Require-Bundle` |
+| R11 | `ApiKeyDialog.getValue()` читал `Text` после `dialog.open()` | «Не удалось сохранить ключ: Widget is disposed» — ключ не сохранялся | значение фиксируется в `okPressed()`; поле ключа перенесено прямо в Preferences, диалог удалён |
+| R12 | ручная правка `settings.properties` с одиночными `\` | `Properties.load()` съедает `\`, путь вида `C:\Users\...` превращался в `C:Users...` | в Preferences кнопка «Выбрать папку...»; в документации требование `/` или `\\`; тест `settings/windows-path-roundtrip` |
+| R13 | пользователь вводит base_url (`https://plusvibeapi.com/v1`), а плагину нужен полный путь | запрос уходил бы на `/v1` и падал | `policy/Endpoints.normalize` дописывает `/chat/completions`; тесты `endpoints/*` |
 
 Результат на момент реализации: `BUILD OK (47 entries)`, `Tests: 78, failed: 0`,
 `BUNDLE RESOLUTION OK (47 imports, 0 gaps)`.

@@ -2,7 +2,6 @@ package com.dbtools.dbeaver.ai.ui;
 
 import org.eclipse.jface.dialogs.MessageDialog;
 import org.eclipse.jface.preference.PreferencePage;
-import org.eclipse.jface.window.Window;
 import org.eclipse.swt.SWT;
 import org.eclipse.swt.layout.GridData;
 import org.eclipse.swt.layout.GridLayout;
@@ -34,6 +33,8 @@ public class AiPreferencePage extends PreferencePage implements IWorkbenchPrefer
     private Button insecureLoopback;
     private Text systemPromptField;
     private Text updateFeedField;
+    private Text apiKeyField;
+    private Button showKey;
     private Label sourceLabel;
     private Label keyStateLabel;
 
@@ -52,8 +53,23 @@ public class AiPreferencePage extends PreferencePage implements IWorkbenchPrefer
         sourceData.horizontalSpan = 2;
         sourceLabel.setLayoutData(sourceData);
 
-        endpointField = addText(root, "Адрес API (chat/completions):", 60);
-        modelField = addText(root, "Модель:", 40);
+        endpointField = addText(root, "Адрес API (base_url, например https://plusvibeapi.com/v1):", 60);
+        modelField = addText(root, "Модель (например gpt-5.6-luna):", 40);
+
+        new Label(root, SWT.NONE).setText("Ключ API:");
+        Composite keyRow = new Composite(root, SWT.NONE);
+        keyRow.setLayout(new GridLayout(2, false));
+        keyRow.setLayoutData(new GridData(SWT.FILL, SWT.CENTER, true, false));
+
+        apiKeyField = new Text(keyRow, SWT.BORDER | SWT.PASSWORD);
+        GridData keyFieldData = new GridData(SWT.FILL, SWT.CENTER, true, false);
+        keyFieldData.widthHint = 420;
+        apiKeyField.setLayoutData(keyFieldData);
+
+        showKey = new Button(keyRow, SWT.CHECK);
+        showKey.setText("показать");
+        showKey.addListener(SWT.Selection, event ->
+            apiKeyField.setEchoChar(showKey.getSelection() ? '\0' : '\u2022'));
 
         new Label(root, SWT.NONE).setText("Таймаут, мс:");
         timeoutSpinner = new Spinner(root, SWT.BORDER);
@@ -83,18 +99,41 @@ public class AiPreferencePage extends PreferencePage implements IWorkbenchPrefer
         updateFeedField = addText(root,
             "Источник обновлений (папка на сетевом диске или URL latest.json):", 60);
 
+        Composite feedRow = new Composite(root, SWT.NONE);
+        GridData feedData = new GridData(SWT.END, SWT.CENTER, true, false);
+        feedData.horizontalSpan = 2;
+        feedRow.setLayoutData(feedData);
+        feedRow.setLayout(new GridLayout(2, false));
+
+        Button pickFeed = new Button(feedRow, SWT.PUSH);
+        pickFeed.setText("Выбрать папку...");
+        pickFeed.addListener(SWT.Selection, event -> pickUpdateFeed());
+
+        Label feedHint = new Label(feedRow, SWT.NONE);
+        feedHint.setText("(при ручной правке файла используйте / или \\\\)");
+
         keyStateLabel = new Label(root, SWT.WRAP);
         GridData keyData = new GridData(SWT.FILL, SWT.TOP, true, false);
         keyData.horizontalSpan = 2;
         keyStateLabel.setLayoutData(keyData);
 
-        Button keyButton = new Button(root, SWT.PUSH);
-        keyButton.setText("Задать ключ API...");
-        keyButton.addListener(SWT.Selection, event -> editApiKey());
+        Composite actions = new Composite(root, SWT.NONE);
+        GridData actionsData = new GridData(SWT.FILL, SWT.CENTER, true, false);
+        actionsData.horizontalSpan = 2;
+        actions.setLayoutData(actionsData);
+        actions.setLayout(new GridLayout(3, false));
 
-        Button testButton = new Button(root, SWT.PUSH);
+        Button clearKey = new Button(actions, SWT.PUSH);
+        clearKey.setText("Удалить сохранённый ключ");
+        clearKey.addListener(SWT.Selection, event -> clearApiKey());
+
+        Button testButton = new Button(actions, SWT.PUSH);
         testButton.setText("Проверить подключение");
         testButton.addListener(SWT.Selection, event -> testConnection());
+
+        Button pasteHint = new Button(actions, SWT.PUSH);
+        pasteHint.setText("Вставить из буфера");
+        pasteHint.addListener(SWT.Selection, event -> pasteFromClipboard());
 
         loadValues();
         return root;
@@ -132,6 +171,8 @@ public class AiPreferencePage extends PreferencePage implements IWorkbenchPrefer
         insecureLoopback.setSelection(settings.isAllowInsecureLoopback());
         systemPromptField.setText(settings.getSystemPrompt());
         updateFeedField.setText(settings.getUpdateFeed());
+        // сам ключ не показываем: он в защищённом хранилище
+        apiKeyField.setText("");
 
         endpointField.setEnabled(!locked);
         modelField.setEnabled(!locked);
@@ -144,22 +185,56 @@ public class AiPreferencePage extends PreferencePage implements IWorkbenchPrefer
 
         sourceLabel.setText("Источник настроек: " + service.getResolution().source()
             + (locked ? "\nПоля заблокированы администратором." : ""));
-        keyStateLabel.setText(SecretStore.getApiKey() == null
-            ? "Ключ API не задан (нужен, только если шлюз его требует)."
-            : "Ключ API сохранён в защищённом хранилище ОС.");
+        keyStateLabel.setText(keyStatusText());
     }
 
-    private void editApiKey() {
-        ApiKeyDialog dialog = new ApiKeyDialog(getShell());
-        if (dialog.open() != Window.OK) {
-            return;
+    private String keyStatusText() {
+        String key = SecretStore.getApiKey();
+        if (key == null) {
+            return "Ключ API не задан. Вставьте ключ в поле выше — он сохранится "
+                + "в защищённом хранилище ОС (не в файле настроек).";
         }
+        return "Ключ сохранён в защищённом хранилище ОС ("
+            + SecretStore.maskedTail(key) + "). "
+            + "Поле выше оставьте пустым, чтобы не менять.";
+    }
+
+    private void clearApiKey() {
         try {
-            SecretStore.setApiKey(dialog.getValue());
+            SecretStore.clearApiKey();
             loadValues();
         } catch (Exception e) {
             MessageDialog.openError(getShell(), "AI",
-                "Не удалось сохранить ключ: " + e.getMessage());
+                "Не удалось удалить ключ: " + e.getMessage());
+        }
+    }
+
+    private void pasteFromClipboard() {
+        org.eclipse.swt.dnd.Clipboard clipboard =
+            new org.eclipse.swt.dnd.Clipboard(getShell().getDisplay());
+        try {
+            Object data = clipboard.getContents(org.eclipse.swt.dnd.TextTransfer.getInstance());
+            if (data instanceof String) {
+                apiKeyField.setText(((String) data).trim());
+            }
+        } finally {
+            clipboard.dispose();
+        }
+    }
+
+    /** Выбор папки обновлений — чтобы путь не набирался вручную и не терял слэши. */
+    private void pickUpdateFeed() {
+        org.eclipse.swt.widgets.DirectoryDialog dialog =
+            new org.eclipse.swt.widgets.DirectoryDialog(getShell());
+        dialog.setText("Папка с latest.json");
+        dialog.setMessage("Выберите папку обновлений (сетевой диск или локальная копия облака)");
+        String current = updateFeedField.getText();
+        if (current != null && !current.isBlank() && !current.contains("://")) {
+            dialog.setFilterPath(current);
+        }
+        String selected = dialog.open();
+        if (selected != null) {
+            updateFeedField.setText(selected);
         }
     }
 
@@ -204,6 +279,18 @@ public class AiPreferencePage extends PreferencePage implements IWorkbenchPrefer
             MessageDialog.openError(getShell(), "AI",
                 "Не удалось сохранить настройки: " + e.getMessage());
         }
+
+        // ключ сохраняется отдельно — в защищённое хранилище ОС, не в файл
+        String key = apiKeyField == null ? "" : apiKeyField.getText().trim();
+        if (!key.isEmpty()) {
+            try {
+                SecretStore.setApiKey(key);
+                apiKeyField.setText("");
+            } catch (Exception e) {
+                MessageDialog.openError(getShell(), "AI",
+                    "Не удалось сохранить ключ: " + e.getMessage());
+            }
+        }
     }
 
     @Override
@@ -226,6 +313,7 @@ public class AiPreferencePage extends PreferencePage implements IWorkbenchPrefer
         sendSchema.setSelection(true);
         insecureLoopback.setSelection(false);
         systemPromptField.setText("");
+        apiKeyField.setText("");
         super.performDefaults();
     }
 }

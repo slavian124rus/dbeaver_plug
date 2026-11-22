@@ -7,7 +7,7 @@ import org.osgi.framework.Bundle;
 public final class AiVersion {
 
     public static final String BUNDLE_ID = "com.dbtools.dbeaver.ai";
-    private static final String FALLBACK = "1.1.0";
+    private static final String FALLBACK = "1.2.0";
 
     private AiVersion() {
     }

@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Properties;
 import java.util.Set;
 import com.dbtools.dbeaver.ai.policy.AiPolicy;
+import com.dbtools.dbeaver.ai.policy.Endpoints;
 
 /**
  * Собирает действующую политику из двух источников:
@@ -62,6 +63,7 @@ public final class PolicyResolver {
         String endpoint = locked
             ? text(p.getProperty("ai.endpoint"))
             : firstNonBlank(s.getEndpoint(), text(p.getProperty("ai.endpoint")));
+        endpoint = Endpoints.normalize(endpoint);
         String model = locked
             ? text(p.getProperty("ai.model"))
             : firstNonBlank(s.getModel(), text(p.getProperty("ai.model")));

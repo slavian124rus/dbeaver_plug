@@ -1,6 +1,6 @@
 ﻿param(
     [string]$DbeaverHome = 'C:\Program Files\DBeaver',
-    [string]$Version = '1.1.0',
+    [string]$Version = '1.2.0',
     [string]$JarPath = '',
     [switch]$Portable,
     [switch]$BundlesInfo,

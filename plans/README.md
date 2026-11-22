@@ -32,7 +32,7 @@
 |---|---|---|
 | Окружение | `.\tools\check-env.ps1` | `ENV OK` |
 | Сборка бандла | `.\build.ps1` | `BUILD OK (66 entries)` |
-| Тесты | `.\run-tests.ps1` | `Tests: 129, failed: 0` |
+| Тесты | `.\run-tests.ps1` | `Tests: 143, failed: 0` |
 | Резолв OSGi | `.\tools\check-bundle.ps1` | `imports checked: 58, gaps: 0` |
 | Нет доступа к данным | `.\tools\check-no-data-access.ps1` | `NO DATA ACCESS OK` |
 | Публикация | `.\tools\publish.ps1 -Feed ...` | `PUBLISHED` + SHA-256 |

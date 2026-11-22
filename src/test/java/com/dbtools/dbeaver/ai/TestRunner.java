@@ -21,6 +21,7 @@ import com.dbtools.dbeaver.ai.net.AiTransport;
 import com.dbtools.dbeaver.ai.net.ChatMessage;
 import com.dbtools.dbeaver.ai.net.HttpTransport;
 import com.dbtools.dbeaver.ai.policy.AiPolicy;
+import com.dbtools.dbeaver.ai.policy.Endpoints;
 import com.dbtools.dbeaver.ai.policy.PolicyLoader;
 import com.dbtools.dbeaver.ai.prefs.AiSettings;
 import com.dbtools.dbeaver.ai.prefs.PolicyResolver;
@@ -570,6 +571,59 @@ public final class TestRunner {
             TestRunner.checkTrue("по сети не ходим", !r.isNewer());
             TestRunner.checkTrue("сообщение про отсутствие манифеста",
                 r.getMessage().contains("не найден"));
+        });
+
+        run("endpoints/base-url", () -> {
+            TestRunner.check("base_url v1", "https://plusvibeapi.com/v1/chat/completions",
+                Endpoints.normalize("https://plusvibeapi.com/v1"));
+            TestRunner.check("полный путь не меняется",
+                "https://plusvibeapi.com/v1/chat/completions",
+                Endpoints.normalize("https://plusvibeapi.com/v1/chat/completions"));
+            TestRunner.check("слэш в конце убирается",
+                "https://plusvibeapi.com/v1/chat/completions",
+                Endpoints.normalize("https://plusvibeapi.com/v1/"));
+            TestRunner.check("только хост",
+                "https://api.example.com/chat/completions",
+                Endpoints.normalize("https://api.example.com"));
+            TestRunner.check("пробелы обрезаются",
+                "https://plusvibeapi.com/v1/chat/completions",
+                Endpoints.normalize("  https://plusvibeapi.com/v1  "));
+            TestRunner.check("пусто", "", Endpoints.normalize(""));
+            TestRunner.check("null", null, Endpoints.normalize(null));
+        });
+
+        run("endpoints/is-complete", () -> {
+            TestRunner.checkTrue("base_url неполный",
+                !Endpoints.isComplete("https://plusvibeapi.com/v1"));
+            TestRunner.checkTrue("полный путь",
+                Endpoints.isComplete("https://plusvibeapi.com/v1/chat/completions"));
+        });
+
+        run("resolver/normalizes-base-url", () -> {
+            AiSettings s = new AiSettings();
+            s.setEndpoint("https://plusvibeapi.com/v1");
+            s.setModel("gpt-5.6-luna");
+            PolicyResolver.Resolution r = PolicyResolver.resolve(s, new Properties(), null);
+            TestRunner.check("endpoint дополнен",
+                "https://plusvibeapi.com/v1/chat/completions", r.policy().getEndpoint());
+            TestRunner.checkTrue("политика активна", r.policy().isEnabled());
+            TestRunner.checkTrue("host в allowlist",
+                r.policy().getAllowedHosts().contains("plusvibeapi.com"));
+        });
+
+        run("settings/windows-path-roundtrip", () -> {
+            java.nio.file.Path dir = Files.createTempDirectory("ai-paths");
+            java.nio.file.Path file = dir.resolve("settings.properties");
+            AiSettings s = new AiSettings();
+            s.setUpdateFeed("\\\\server\\share\\dbeaver-ai");
+            s.setSystemPrompt("строка с \\\\ и \"кавычками\"");
+            s.save(file);
+
+            AiSettings loaded = AiSettings.load(file);
+            TestRunner.check("сетевой путь сохранён", "\\\\server\\share\\dbeaver-ai",
+                loaded.getUpdateFeed());
+            TestRunner.check("промпт сохранён", "строка с \\\\ и \"кавычками\"",
+                loaded.getSystemPrompt());
         });
 
         System.out.println("Tests: " + (passed + failures.size())
