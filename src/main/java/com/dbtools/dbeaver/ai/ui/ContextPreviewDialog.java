@@ -2,6 +2,7 @@ package com.dbtools.dbeaver.ai.ui;
 
 import org.eclipse.jface.dialogs.Dialog;
 import org.eclipse.jface.dialogs.IDialogConstants;
+import org.eclipse.jface.resource.JFaceResources;
 import org.eclipse.swt.SWT;
 import org.eclipse.swt.layout.GridData;
 import org.eclipse.swt.layout.GridLayout;
@@ -16,17 +17,31 @@ public final class ContextPreviewDialog extends Dialog {
 
     private final String endpoint;
     private final String payload;
+    private final boolean confirmation;
+    private final String title;
 
     public ContextPreviewDialog(Shell parentShell, String endpoint, String payload) {
+        this(parentShell, "Проверка контекста", endpoint, payload, true);
+    }
+
+    public static ContextPreviewDialog inspect(Shell parentShell, String title, String content) {
+        return new ContextPreviewDialog(parentShell, title, "", content, false);
+    }
+
+    private ContextPreviewDialog(Shell parentShell, String title, String endpoint, String payload,
+                                 boolean confirmation) {
         super(parentShell);
+        this.title = title;
         this.endpoint = endpoint;
         this.payload = payload;
+        this.confirmation = confirmation;
+        setShellStyle(getShellStyle() | SWT.RESIZE | SWT.MAX);
     }
 
     @Override
     protected void configureShell(Shell shell) {
         super.configureShell(shell);
-        shell.setText("AI: что будет отправлено");
+        shell.setText(title);
     }
 
     @Override
@@ -35,12 +50,12 @@ public final class ContextPreviewDialog extends Dialog {
         area.setLayout(new GridLayout(1, false));
 
         Label info = new Label(area, SWT.WRAP);
-        info.setText("Сервер: " + endpoint
-            + "\nРазмер: " + payload.length() + " символов"
-            + "\nПроверьте текст перед отправкой.");
+        info.setText(confirmation ? "Сервер · " + endpoint + "\nПроверьте замаскированный контекст."
+            : "Замаскированный текст для просмотра");
 
         Text text = new Text(area,
             SWT.MULTI | SWT.BORDER | SWT.V_SCROLL | SWT.H_SCROLL | SWT.READ_ONLY);
+        text.setFont(JFaceResources.getTextFont());
         text.setText(payload);
         GridData data = new GridData(SWT.FILL, SWT.FILL, true, true);
         data.widthHint = 700;
@@ -51,12 +66,9 @@ public final class ContextPreviewDialog extends Dialog {
 
     @Override
     protected void createButtonsForButtonBar(Composite parent) {
-        createButton(parent, IDialogConstants.OK_ID, "Отправить", true);
-        createButton(parent, IDialogConstants.CANCEL_ID,
-            IDialogConstants.CANCEL_LABEL, false);
-    }
-
-    public boolean isApproved() {
-        return getReturnCode() == IDialogConstants.OK_ID;
+        createButton(parent, IDialogConstants.OK_ID, confirmation ? "Отправить" : "Закрыть", true);
+        if (confirmation) {
+            createButton(parent, IDialogConstants.CANCEL_ID, "Отмена", false);
+        }
     }
 }

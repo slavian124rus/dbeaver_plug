@@ -20,6 +20,10 @@ $forbidden = @(
     'DBCSession',
     'fetchRow',
     'readRow',
+    'readData\s*\(',
+    'countData\s*\(',
+    'DBSDataContainer',
+    'DBDDataReceiver',
     'getInputStream'
 )
 

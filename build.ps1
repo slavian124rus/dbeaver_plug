@@ -1,6 +1,6 @@
 ﻿param(
     [string]$DbeaverHome = 'C:\Program Files\DBeaver',
-    [string]$Version = '1.2.0'
+    [string]$Version = '2.1.0'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -13,7 +13,13 @@ if (-not (Test-Path $plugins)) { throw "DBeaver не найден: $plugins" }
 $out = Join-Path $root 'build'
 $classes = Join-Path $out 'classes'
 $dist = Join-Path $root 'dist'
-Remove-Item $classes, $dist -Recurse -Force -ErrorAction SilentlyContinue
+if (Test-Path -LiteralPath $classes) {
+    $resolvedClasses = (Resolve-Path -LiteralPath $classes).ProviderPath
+    if ($resolvedClasses -ne [IO.Path]::GetFullPath($classes)) {
+        throw "Неожиданный путь сборки: $resolvedClasses"
+    }
+    Remove-Item -LiteralPath $resolvedClasses -Recurse -Force
+}
 New-Item -ItemType Directory -Force -Path $classes, $dist | Out-Null
 
 $sources = Get-ChildItem (Join-Path $root 'src\main\java') -Recurse -Filter *.java |

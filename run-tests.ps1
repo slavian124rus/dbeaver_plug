@@ -33,7 +33,7 @@ $javacExit = $LASTEXITCODE
 $ErrorActionPreference = 'Stop'
 if ($javacExit -ne 0) { throw "javac (test) failed: $javacExit" }
 
-$runCp = @($testClasses, $mainClasses) -join ';'
+$runCp = @($testClasses, $mainClasses, (Join-Path $plugins '*')) -join ';'
 $ErrorActionPreference = 'Continue'
 & java '-Dfile.encoding=UTF-8' -cp $runCp com.dbtools.dbeaver.ai.TestRunner
 $testExit = $LASTEXITCODE

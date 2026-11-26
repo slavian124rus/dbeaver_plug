@@ -14,7 +14,9 @@ import com.dbtools.dbeaver.ai.net.HttpTransport;
 import com.dbtools.dbeaver.ai.policy.AiPolicy;
 import com.dbtools.dbeaver.ai.policy.PolicyLoader;
 import com.dbtools.dbeaver.ai.prefs.AiSettings;
+import com.dbtools.dbeaver.ai.prefs.AgentCatalog;
 import com.dbtools.dbeaver.ai.prefs.PolicyResolver;
+import com.dbtools.dbeaver.ai.sql.SqlRedactor;
 
 /** Единственная точка доступа к настройкам, политике и клиенту. */
 public final class AiService {
@@ -25,13 +27,12 @@ public final class AiService {
     private final PolicyResolver.Resolution resolution;
     private final AiClient client;
 
-    private AiService(AiSettings settings, PolicyResolver.Resolution resolution) {
+    private AiService(AiSettings settings, PolicyResolver.Resolution resolution, Supplier<String> token) {
         this.settings = settings;
         this.resolution = resolution;
         AiPolicy policy = resolution.policy();
         int timeout = policy.getTimeoutMs() > 0 ? policy.getTimeoutMs() : 120_000;
         AuditLog audit = new AuditLog(policy.getAuditLogPath());
-        Supplier<String> token = SecretStore::getApiKey;
         this.client = new AiClient(policy,
             new HttpTransport(Duration.ofSeconds(15), Duration.ofMillis(timeout)),
             audit, token);
@@ -39,13 +40,20 @@ public final class AiService {
 
     public static synchronized AiService getInstance() {
         if (instance == null) {
-            instance = build();
+            instance = build(AiSettings.load(), SecretStore::getApiKey);
         }
         return instance;
     }
 
-    private static AiService build() {
-        AiSettings settings = AiSettings.load();
+    public static AiService preview(AiSettings settings, String enteredKey) {
+        return build(settings, enteredKey.isBlank() ? SecretStore::getApiKey : () -> enteredKey);
+    }
+
+    private static AiService build(AiSettings settings, Supplier<String> token) {
+        return new AiService(settings, resolve(settings), token);
+    }
+
+    public static PolicyResolver.Resolution resolve(AiSettings settings) {
         Path policyPath = PolicyLoader.resolve();
         Properties fileProps = new Properties();
         if (policyPath != null) {
@@ -55,7 +63,7 @@ public final class AiService {
                 // политика нечитаема — работаем на настройках пользователя
             }
         }
-        return new AiService(settings, PolicyResolver.resolve(settings, fileProps, policyPath));
+        return PolicyResolver.resolve(settings, fileProps, policyPath);
     }
 
     /** Сбросить кэш: следующий getInstance() перечитает настройки и файл политики. */
@@ -86,6 +94,14 @@ public final class AiService {
 
     public boolean isSettingsLocked() {
         return resolution.isLocked();
+    }
+
+    public SqlRedactor redactor() {
+        return new SqlRedactor(resolution.sensitiveTerms());
+    }
+
+    public AgentCatalog agents() {
+        return isSettingsLocked() ? AgentCatalog.EMPTY : settings.getAgents();
     }
 }
 

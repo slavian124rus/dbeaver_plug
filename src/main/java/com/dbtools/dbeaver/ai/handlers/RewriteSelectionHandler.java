@@ -2,24 +2,17 @@ package com.dbtools.dbeaver.ai.handlers;
 
 import org.eclipse.core.commands.AbstractHandler;
 import org.eclipse.core.commands.ExecutionEvent;
-import org.eclipse.core.runtime.IProgressMonitor;
-import org.eclipse.core.runtime.IStatus;
-import org.eclipse.core.runtime.Status;
-import org.eclipse.core.runtime.jobs.Job;
 import org.eclipse.jface.window.Window;
-import org.eclipse.swt.widgets.Display;
 import org.eclipse.ui.IEditorPart;
 import org.eclipse.ui.handlers.HandlerUtil;
 import org.jkiss.dbeaver.runtime.DBWorkbench;
 import com.dbtools.dbeaver.ai.AiService;
 import com.dbtools.dbeaver.ai.ctx.EditorContext;
-import com.dbtools.dbeaver.ai.ctx.SchemaContextBuilder;
-import com.dbtools.dbeaver.ai.net.AiClient;
-import com.dbtools.dbeaver.ai.net.AiException;
 import com.dbtools.dbeaver.ai.policy.AiPolicy;
 import com.dbtools.dbeaver.ai.sql.CodeFences;
 import com.dbtools.dbeaver.ai.sql.PromptFactory;
-import com.dbtools.dbeaver.ai.ui.ContextPreviewDialog;
+import com.dbtools.dbeaver.ai.sql.SqlRedactor;
+import com.dbtools.dbeaver.ai.ui.AiChatView;
 import com.dbtools.dbeaver.ai.ui.DiffDialog;
 import com.dbtools.dbeaver.ai.ui.InstructionDialog;
 
@@ -57,54 +50,36 @@ public class RewriteSelectionHandler extends AbstractHandler {
             return null;
         }
 
-        String schema = service.isSendSchema()
-            ? SchemaContextBuilder.buildSchemaText(snapshot, policy.getMaxContextChars())
-            : "";
-        String prompt = PromptFactory.buildRewrite(schema, fragment,
-            instruction.getValue());
-
-        ContextPreviewDialog preview = new ContextPreviewDialog(
-            HandlerUtil.getActiveShell(event), policy.getEndpoint(), prompt);
-        if (preview.open() != Window.OK) {
-            return null;
-        }
-
-        String connection = snapshot.getConnectionName();
-        AiClient client = service.getClient();
-        Job job = new Job("AI: правка фрагмента") {
-            @Override
-            protected IStatus run(IProgressMonitor monitor) {
-                try {
-                    String answer = client.chat(connection,
-                        java.util.List.of(
-                            com.dbtools.dbeaver.ai.net.ChatMessage.system(
-                                policy.getSystemPrompt() == null
-                                    ? "Ты редактируешь SQL." : policy.getSystemPrompt()),
-                            com.dbtools.dbeaver.ai.net.ChatMessage.user(prompt)));
-                    String replacement = CodeFences.strip(answer);
-                    Display.getDefault().asyncExec(() ->
-                        showDiff(editor, fragment, replacement, offset, length));
-                } catch (AiException e) {
-                    DBWorkbench.getPlatformUI().showError("AI", e.getMessage());
-                }
-                return Status.OK_STATUS;
-            }
-        };
-        job.setUser(true);
-        job.schedule();
+        SqlRedactor redactor = service.redactor();
+        String prompt = PromptFactory.build(PromptFactory.Task.REWRITE, null, null,
+            redactor.message(instruction.getValue())).strip();
+        String masked = snapshot.maskedSql(redactor);
+        AiChatView.runEditorTask(prompt, masked, snapshot,
+            answer -> showDiff(editor, fragment, masked, CodeFences.strip(answer), offset, length));
         return null;
     }
 
-    private void showDiff(IEditorPart editor, String before, String after,
+    private void showDiff(IEditorPart editor, String before, String masked, String after,
                           int offset, int length) {
+        boolean editorOpen = java.util.Arrays.stream(editor.getSite().getPage().getEditorReferences())
+            .anyMatch(reference -> reference.getEditor(false) == editor);
+        if (!editorOpen || editor.getSite().getShell().isDisposed()) {
+            return;
+        }
+        boolean hasMasks = after.contains(SqlRedactor.MASK) || !masked.equals(before);
         DiffDialog dialog = new DiffDialog(editor.getSite().getShell(),
-            "правка фрагмента", before, after,
-            result -> apply(editor, offset, length, result));
+            "правка фрагмента", before, after, hasMasks ? null
+                : result -> apply(editor, offset, length, before, result));
         dialog.open();
     }
 
-    private void apply(IEditorPart editor, int offset, int length, String text) {
+    private void apply(IEditorPart editor, int offset, int length, String before, String text) {
         try {
+            String document = EditorContext.documentText(editor);
+            if (document == null || offset + length > document.length()
+                    || !document.regionMatches(offset, before, 0, length)) {
+                throw new IllegalStateException("Исходный фрагмент изменился. Запустите правку повторно.");
+            }
             EditorContext.replaceRange(editor, offset, length, text);
         } catch (Exception e) {
             DBWorkbench.getPlatformUI().showError("AI",

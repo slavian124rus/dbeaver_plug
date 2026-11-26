@@ -1,7 +1,7 @@
 ﻿param(
     [Parameter(Mandatory = $true)]
     [string]$Feed,
-    [string]$Version = '1.2.0',
+    [string]$Version = '2.1.0',
     [string]$Notes = ''
 )
 

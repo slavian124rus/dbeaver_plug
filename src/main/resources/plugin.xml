@@ -20,6 +20,7 @@
       <command id="com.dbtools.dbeaver.ai.cmd.generate" name="AI: сгенерировать SQL"/>
       <command id="com.dbtools.dbeaver.ai.cmd.fix" name="AI: исправить запрос"/>
       <command id="com.dbtools.dbeaver.ai.cmd.rewrite" name="AI: изменить выделенный фрагмент"/>
+      <command id="com.dbtools.dbeaver.ai.cmd.attachObject" name="AI: добавить объект в диалог"/>
    </extension>
 
    <extension point="org.eclipse.ui.handlers">
@@ -31,11 +32,24 @@
                class="com.dbtools.dbeaver.ai.handlers.FixQueryHandler"/>
       <handler commandId="com.dbtools.dbeaver.ai.cmd.rewrite"
                class="com.dbtools.dbeaver.ai.handlers.RewriteSelectionHandler"/>
+      <handler commandId="com.dbtools.dbeaver.ai.cmd.attachObject"
+               class="com.dbtools.dbeaver.ai.handlers.AttachDatabaseObjectHandler"/>
    </extension>
 
    <extension point="org.eclipse.ui.menus">
 
       <menuContribution locationURI="popup:org.eclipse.ui.popup.any?after=additions">
+         <command commandId="com.dbtools.dbeaver.ai.cmd.attachObject"
+                  label="AI: добавить объект в диалог" style="push">
+            <visibleWhen checkEnabled="false">
+               <with variable="selection">
+                  <count value="1"/>
+                  <iterate>
+                     <instanceof value="org.jkiss.dbeaver.model.navigator.DBNDatabaseNode"/>
+                  </iterate>
+               </with>
+            </visibleWhen>
+         </command>
          <command commandId="com.dbtools.dbeaver.ai.cmd.explain"
                   label="AI: объяснить запрос" style="push">
             <visibleWhen checkEnabled="false">

@@ -29,6 +29,8 @@ public final class AiSettings {
     private String systemPrompt = "";
     private String updateFeed = "";
     private int chatMaxTurns = 12;
+    private String sensitiveTerms = "";
+    private AgentCatalog agents = AgentCatalog.EMPTY;
 
     public static Path defaultPath() {
         String explicit = System.getProperty(SYSTEM_PROPERTY);
@@ -68,6 +70,8 @@ public final class AiSettings {
         settings.systemPrompt = text(props, "systemPrompt", settings.systemPrompt);
         settings.updateFeed = text(props, "updateFeed", settings.updateFeed);
         settings.chatMaxTurns = number(props, "chatMaxTurns", settings.chatMaxTurns);
+        settings.sensitiveTerms = text(props, "sensitiveTerms", settings.sensitiveTerms);
+        settings.agents = AgentCatalog.decode(props.getProperty("agents"));
         return settings;
     }
 
@@ -87,6 +91,8 @@ public final class AiSettings {
         props.setProperty("systemPrompt", nullSafe(systemPrompt));
         props.setProperty("updateFeed", nullSafe(updateFeed));
         props.setProperty("chatMaxTurns", Integer.toString(chatMaxTurns));
+        props.setProperty("sensitiveTerms", sensitiveTerms);
+        props.setProperty("agents", agents.encode());
 
         Path parent = path.getParent();
         if (parent != null) {
@@ -195,5 +201,21 @@ public final class AiSettings {
 
     public void setChatMaxTurns(int chatMaxTurns) {
         this.chatMaxTurns = chatMaxTurns;
+    }
+
+    public String getSensitiveTerms() {
+        return sensitiveTerms;
+    }
+
+    public void setSensitiveTerms(String value) {
+        sensitiveTerms = nullSafe(value).strip();
+    }
+
+    public AgentCatalog getAgents() {
+        return agents;
+    }
+
+    public void setAgents(AgentCatalog value) {
+        agents = value;
     }
 }

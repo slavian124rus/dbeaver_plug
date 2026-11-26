@@ -68,8 +68,9 @@ public final class DiffDialog extends Dialog {
         colorize(text, lines);
 
         Label hint = new Label(area, SWT.WRAP);
-        hint.setText("«Применить» заменит выделенный фрагмент в редакторе. "
-            + "Запрос при этом не выполняется.");
+        hint.setText(onApply == null
+            ? "В запросе или ответе есть маски. Проверьте значения перед переносом изменений в редактор."
+            : "«Применить» заменит выделенный фрагмент в редакторе.");
         return area;
     }
 
@@ -104,9 +105,10 @@ public final class DiffDialog extends Dialog {
 
     @Override
     protected void createButtonsForButtonBar(Composite parent) {
-        createButton(parent, IDialogConstants.OK_ID, "Применить", true);
-        createButton(parent, IDialogConstants.CANCEL_ID,
-            IDialogConstants.CANCEL_LABEL, false);
+        if (onApply != null) {
+            createButton(parent, IDialogConstants.OK_ID, "Применить", true);
+        }
+        createButton(parent, IDialogConstants.CANCEL_ID, "Закрыть", onApply == null);
     }
 
     @Override

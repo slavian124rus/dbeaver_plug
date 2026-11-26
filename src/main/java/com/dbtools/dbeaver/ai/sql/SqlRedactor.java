@@ -1,73 +1,310 @@
 package com.dbtools.dbeaver.ai.sql;
 
-/**
- * Маскирует значения в SQL до отправки в модель: строковые литералы -> '',
- * длинные числа -> ?. Идентификаторы, ключевые слова и типы не меняются.
- * Задача — не дать уйти в модель реальным ИНН, суммам, ФИО, датам.
- */
+import java.util.ArrayList;
+import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/** Маскирование выполняется до обрезки контекста и до записи истории. */
 public final class SqlRedactor {
+    public static final String MASK = "*****";
+    private static final Pattern DOLLAR = Pattern.compile("\\$(?:[a-zA-Z_][a-zA-Z_0-9]*)?\\$");
+    private static final Pattern ROUTINE_BODY = Pattern.compile(
+        "(?is)(?:\\b(?:CREATE|ALTER)\\s+(?:(?:OR\\s+(?:REPLACE|ALTER))\\s+)?"
+        + "(?:FUNCTION|PROCEDURE)\\b[^;]*\\bAS\\s*|\\bDO\\s*)$");
+    private static final Pattern BODY_LANGUAGE = Pattern.compile(
+        "(?is)^\\s*(?:(?:LANGUAGE\\s+(?:SQL|PLPGSQL)\\b)|;|$)");
+    private static final Pattern SQL_BODY = Pattern.compile(
+        "(?is)^\\s*(?:(?:--[^\\r\\n]*(?:\\R|$)|/\\*.*?\\*/)\\s*)*"
+        + "(?:SELECT|WITH|BEGIN|DECLARE|INSERT|UPDATE|DELETE|RETURN|CALL|VALUES)\\b");
+    private static final Pattern UNKNOWN_BODY = Pattern.compile(
+        "(?is)\\bLANGUAGE\\s+(?!(?:SQL|PLPGSQL)\\b)\\w+");
+    private static final Pattern NUMBER = Pattern.compile(
+        "(?<![\\p{L}\\p{N}_$#])(?:0[xX][0-9a-fA-F]+|0[bB][01]+"
+        + "|(?:\\d+(?:\\.\\d+)?|\\.\\d+)(?:[eE][+-]?\\d+)?)(?![\\p{L}\\p{N}_$#])");
+    private static final Pattern SENSITIVE = Pattern.compile(
+        "(?iu)(?:[a-z][a-z\\d+.-]*://[^\\s'\"<>]+"
+        + "|[\\w.+-]+@(?:[\\p{L}\\d-]+\\.)+[\\p{L}]{2,}"
+        + "|(?<![\\w.])(?:[\\p{L}\\d](?:[\\p{L}\\d-]*[\\p{L}\\d])?\\.)+"
+        + "(?:local|localhost|internal|corp|lan|test|example|com|org|net|edu|gov|io|dev|app"
+        + "|ru|рф|su|uk|de|fr|cn|us|info|biz|cloud|online|site|pro|tech|ai|xyz|me|co)"
+        + "(?![\\p{L}\\d_-])"
+        + "|(?<!\\d)(?:\\d{1,3}\\.){3}\\d{1,3}(?!\\d)"
+        + "|\\b(?:sk-[\\w-]{8,}|(?:AKIA|ASIA)[A-Z0-9]{16}|gh[pousr]_[\\w]{12,}"
+        + "|eyJ[\\w-]+\\.[\\w-]+\\.[\\w-]+)"
+        + "|\\b(?:[\\da-f]{8}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{12}|[\\da-f]{24,})\\b"
+        + "|-----BEGIN [^-\\r\\n]*PRIVATE KEY-----[\\s\\S]*?(?:-----END [^-\\r\\n]*PRIVATE KEY-----|\\z))");
+    private static final Pattern ASSIGNMENT = Pattern.compile(
+        "(?iu)(\\b(?:api[_ -]?key|access[_ -]?token|auth[_ -]?token|client[_ -]?secret|"
+        + "private[_ -]?key|secret|password|passwd|pwd|token|пароль|ключ(?:\\s+API)?|"
+        + "(?:участок|партия|посылка|site|lot|batch|parcel)(?:[_ -]?(?:id|name|code|number|no))?)"
+        + "\\b\\s*[\"']?\\s*[:=]\\s*|\\bBearer\\s+)"
+        + "(\"[^\"]*(?:\"|$)|'[^']*(?:'|$)|[^\\s,;<>\\])]+)");
+    private static final Pattern USER_QUOTES = Pattern.compile(
+        "'(?:[^'\\r\\n]|'')*'|«[^»\\r\\n]*»|\"[^\"\\r\\n]*\"");
+    private static final Pattern MARKDOWN_CODE = Pattern.compile(
+        "(?m)^[ \\t]*\\x60{3}[^\\r\\n]*\\R([\\s\\S]*?)(?:^[ \\t]*\\x60{3}[^\\r\\n]*|\\z)");
+    private static final Pattern SQL_START = Pattern.compile(
+        "(?is)^\\s*(?:SELECT|WITH|CREATE|ALTER|INSERT|UPDATE|DELETE|MERGE|EXEC(?:UTE)?|CALL|DECLARE)\\b");
+    private final Pattern custom;
 
-    /** Числа короче порога считаются синтаксисом (decimal(18,2)), а не данными. */
-    private static final int MIN_DIGITS_TO_MASK = 3;
-
-    private SqlRedactor() {
+    public SqlRedactor(String additionalTerms) {
+        List<String> terms = new ArrayList<>(List.of("knfmp", "chop"));
+        if (additionalTerms != null) {
+            for (String term : additionalTerms.split("[,\\r\\n]+")) {
+                if (!term.isBlank()) {
+                    terms.add(term.strip());
+                }
+            }
+        }
+        terms.sort((a, b) -> Integer.compare(b.length(), a.length()));
+        custom = Pattern.compile("(?iu)(?<![\\p{L}\\d])(?:"
+            + String.join("|", terms.stream().distinct().map(Pattern::quote).toList())
+            + ")[\\p{L}\\p{N}_$#-]*");
     }
 
     public static String mask(String sql) {
-        if (sql == null) {
-            return null;
+        return new SqlRedactor(null).sql(sql);
+    }
+
+    public String sql(String sql) {
+        return sql(sql, false);
+    }
+
+    public String sql(String sql, boolean postgresIdentifiers) {
+        return sql == null ? null : selection(sql, 0, sql.length(), postgresIdentifiers);
+    }
+
+    public String selection(String sql, int offset, int length) {
+        return selection(sql, offset, length, false);
+    }
+
+    public String selection(String sql, int offset, int length, boolean postgresIdentifiers) {
+        if (sql == null || length <= 0 || offset < 0 || offset >= sql.length()) {
+            return "";
         }
-        StringBuilder out = new StringBuilder(sql.length());
-        int i = 0;
-        int length = sql.length();
-        while (i < length) {
+        List<Span> spans = new ArrayList<>();
+        scan(sql, 0, sql.length(), true, postgresIdentifiers, spans);
+        return render(sql, offset, Math.min(sql.length(), (int) Math.min(
+            Integer.MAX_VALUE, (long) offset + length)), spans);
+    }
+
+    public String text(String text) {
+        if (text == null || text.isEmpty()) {
+            return "";
+        }
+        List<Span> spans = new ArrayList<>();
+        sensitive(text, 0, text.length(), spans, true);
+        matches(USER_QUOTES.matcher(text), 0, 1, "'" + MASK + "'", spans);
+        return render(text, 0, text.length(), spans);
+    }
+
+    public String message(String value) {
+        if (value == null || value.isBlank()) {
+            return "";
+        }
+        if (SQL_START.matcher(value).lookingAt()) {
+            return sql(value);
+        }
+        Matcher code = MARKDOWN_CODE.matcher(value);
+        StringBuilder result = new StringBuilder();
+        int pos = 0;
+        while (code.find()) {
+            result.append(text(value.substring(pos, code.start(1)))).append(sql(code.group(1)));
+            result.append(value, code.end(1), code.end());
+            pos = code.end();
+        }
+        return result.append(text(value.substring(pos))).toString();
+    }
+
+    /** Метаданные передаются как имена и типы, с той же фильтрацией секретов. */
+    public String name(String name) {
+        if (name == null) {
+            return "";
+        }
+        List<Span> spans = new ArrayList<>();
+        sensitive(name, 0, name.length(), spans, true);
+        return render(name, 0, name.length(), spans).replaceAll("[\\p{Cntrl}]", " ");
+    }
+
+    private void scan(String sql, int start, int end, boolean allowBody,
+                      boolean postgresIdentifiers, List<Span> spans) {
+        int plain = start;
+        for (int i = start; i < end;) {
             char c = sql.charAt(i);
-            if (c == '\'') {
-                out.append("''");
-                i = skipStringLiteral(sql, i);
-            } else if (Character.isDigit(c) && !isIdentifierPart(previous(sql, i))) {
-                int start = i;
-                int digits = 0;
-                while (i < length
-                        && (Character.isDigit(sql.charAt(i)) || sql.charAt(i) == '.')) {
-                    if (Character.isDigit(sql.charAt(i))) {
-                        digits++;
-                    }
-                    i++;
+            char next = i + 1 < end ? sql.charAt(i + 1) : '\0';
+            int stop = i;
+            String replacement = MASK;
+            if ((c == '-' && next == '-') || (c == '#' && Character.isWhitespace(next))) {
+                stop = i + 1;
+                while (stop < end && sql.charAt(stop) != '\n' && sql.charAt(stop) != '\r') {
+                    stop++;
                 }
-                if (digits >= MIN_DIGITS_TO_MASK) {
-                    out.append('?');
+                replacement = "-- " + MASK;
+            } else if (c == '/' && next == '*') {
+                stop = blockEnd(sql, i + 2, end);
+                replacement = "/* " + MASK + " */";
+            } else if (c == '\'' || (c == '"' && !postgresIdentifiers)) {
+                stop = quotedEnd(sql, i, end, c);
+                replacement = stop == i + 2 && next == c ? "" + c + c : c + MASK + c;
+            } else if (c == '[' || c == 96 || c == '"') {
+                char close = c == '[' ? ']' : c;
+                int closing = quotedEnd(sql, i, end, close);
+                addPlain(sql, plain, i, spans);
+                int insideEnd = Math.max(i + 1, closing - 1);
+                if (sql.charAt(closing - 1) != close
+                        || (c == '[' && !sql.substring(i + 1, insideEnd)
+                            .matches("[\\p{L}_#][\\p{L}\\p{N}_$# -]*"))) {
+                    spans.add(new Span(i, closing, c + MASK + close));
                 } else {
-                    out.append(sql, start, i);
+                    sensitive(sql, i + 1, insideEnd, spans, true);
                 }
+                plain = i = closing;
+                continue;
+            } else if ((c == 'q' || c == 'Q') && next == '\''
+                    && i + 2 < end) {
+                char delimiter = sql.charAt(i + 2);
+                char closing = switch (delimiter) {
+                    case '[' -> ']';
+                    case '{' -> '}';
+                    case '(' -> ')';
+                    case '<' -> '>';
+                    default -> delimiter;
+                };
+                int finish = sql.indexOf(closing + "'", i + 3);
+                stop = finish < 0 || finish >= end - 1 ? end : finish + 2;
+                replacement = "'" + MASK + "'";
+            } else if (c == '$' && (i == start || !identifierPart(sql.charAt(i - 1)))) {
+                Matcher dollar = DOLLAR.matcher(sql).region(i, end);
+                if (dollar.lookingAt()) {
+                    String tag = dollar.group();
+                    int finish = sql.indexOf(tag, dollar.end());
+                    boolean closed = finish >= 0 && finish + tag.length() <= end;
+                    if (closed && allowBody && isSqlBody(sql, start, i, dollar.end(), finish, tag)) {
+                        addPlain(sql, plain, i, spans);
+                        if (!name(tag).equals(tag)) {
+                            spans.add(new Span(i, dollar.end(), "$$"));
+                            spans.add(new Span(finish, finish + tag.length(), "$$"));
+                        }
+                        scan(sql, dollar.end(), finish, false, postgresIdentifiers, spans);
+                        plain = i = finish + tag.length();
+                        continue;
+                    }
+                    stop = closed ? finish + tag.length() : end;
+                    replacement = "'" + MASK + "'";
+                }
+            }
+            if (stop > i) {
+                addPlain(sql, plain, i, spans);
+                spans.add(new Span(i, stop, replacement));
+                plain = i = stop;
             } else {
-                out.append(c);
                 i++;
             }
         }
-        return out.toString();
+        addPlain(sql, plain, end, spans);
     }
 
-    private static int skipStringLiteral(String sql, int start) {
-        int i = start + 1;
-        while (i < sql.length()) {
-            if (sql.charAt(i) == '\'') {
-                if (i + 1 < sql.length() && sql.charAt(i + 1) == '\'') {
-                    i += 2; // экранированная кавычка внутри литерала
-                    continue;
-                }
-                return i + 1;
-            }
-            i++;
-        }
-        return i; // незакрытый литерал — не падаем
+    private static boolean isSqlBody(String sql, int start, int opening, int bodyStart,
+                                     int closing, String tag) {
+        return ROUTINE_BODY.matcher(sql).region(start, opening).find()
+            && SQL_BODY.matcher(sql).region(bodyStart, closing).lookingAt()
+            && !UNKNOWN_BODY.matcher(sql).region(start, opening).find()
+            && BODY_LANGUAGE.matcher(sql).region(closing + tag.length(), sql.length()).lookingAt();
     }
 
-    private static char previous(String sql, int index) {
-        return index == 0 ? ' ' : sql.charAt(index - 1);
-    }
-
-    private static boolean isIdentifierPart(char c) {
+    private static boolean identifierPart(char c) {
         return Character.isLetterOrDigit(c) || c == '_' || c == '$' || c == '#';
     }
+
+    private static int quotedEnd(String sql, int start, int end, char quote) {
+        for (int i = start + 1; i < end; i++) {
+            char c = sql.charAt(i);
+            if (c == '\\' && quote != ']' && i + 1 < end) {
+                if (quote == sql.charAt(i + 1) && (start == 0
+                        || (sql.charAt(start - 1) != 'E' && sql.charAt(start - 1) != 'e'))) {
+                    // Диалект неизвестен: разные правила закрытия кавычки.
+                    return end;
+                }
+                i++;
+            } else if (c == quote) {
+                if (i + 1 >= end || sql.charAt(i + 1) != quote) {
+                    return i + 1;
+                }
+                i++;
+            }
+        }
+        return end;
+    }
+
+    private static int blockEnd(String sql, int i, int end) {
+        int depth = 1;
+        while (i + 1 < end) {
+            if (sql.startsWith("/*", i)) {
+                depth++;
+                i += 2;
+            } else if (sql.startsWith("*/", i)) {
+                i += 2;
+                if (--depth == 0) {
+                    return i;
+                }
+            } else {
+                i++;
+            }
+        }
+        return end;
+    }
+
+    private void addPlain(String sql, int start, int end, List<Span> spans) {
+        sensitive(sql, start, end, spans, true);
+        Matcher number = NUMBER.matcher(sql).region(start, end);
+        while (number.find()) {
+            String value = number.group();
+            if (value.length() >= 3 && (value.chars().filter(Character::isDigit).count() >= 3
+                    || value.matches("(?i)0[xb].+|.+e.+"))) {
+                spans.add(new Span(number.start(), number.end(), MASK));
+            }
+        }
+    }
+
+    private void sensitive(String text, int start, int end, List<Span> spans, boolean labels) {
+        matches(SENSITIVE.matcher(text).region(start, end), 0, 0, MASK, spans);
+        matches(custom.matcher(text).region(start, end), 0, 0, MASK, spans);
+        if (labels) {
+            matches(ASSIGNMENT.matcher(text).region(start, end), 2, 0, MASK, spans);
+        }
+    }
+
+    private static void matches(Matcher matcher, int group, int keepEmpty,
+                                String replacement, List<Span> spans) {
+        while (matcher.find()) {
+            if (keepEmpty == 0 || matcher.end(group) - matcher.start(group) > 2) {
+                spans.add(new Span(matcher.start(group), matcher.end(group), replacement));
+            }
+        }
+    }
+
+    private static String render(String text, int start, int end, List<Span> spans) {
+        spans.sort((a, b) -> Integer.compare(a.start(), b.start()));
+        StringBuilder masked = new StringBuilder();
+        int pos = start;
+        for (int i = 0; i < spans.size(); i++) {
+            Span span = spans.get(i);
+            int finish = span.end();
+            while (i + 1 < spans.size() && spans.get(i + 1).start() < finish) {
+                finish = Math.max(finish, spans.get(++i).end());
+            }
+            if (finish <= pos) {
+                continue;
+            }
+            if (span.start() >= end) {
+                break;
+            }
+            masked.append(text, pos, Math.max(pos, span.start())).append(span.replacement());
+            pos = Math.min(end, finish);
+        }
+        return masked.append(text, pos, end).toString();
+    }
+
+    private record Span(int start, int end, String replacement) {}
 }

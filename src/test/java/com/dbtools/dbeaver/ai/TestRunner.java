@@ -14,16 +14,19 @@ import java.util.Set;
 import com.dbtools.dbeaver.ai.audit.AuditLog;
 import com.dbtools.dbeaver.ai.ctx.SchemaText;
 import com.dbtools.dbeaver.ai.ctx.TableInfo;
+import com.dbtools.dbeaver.ai.ctx.MetadataRequest;
 import com.dbtools.dbeaver.ai.json.MiniJson;
 import com.dbtools.dbeaver.ai.net.AiClient;
 import com.dbtools.dbeaver.ai.net.AiException;
 import com.dbtools.dbeaver.ai.net.AiTransport;
 import com.dbtools.dbeaver.ai.net.ChatMessage;
+import com.dbtools.dbeaver.ai.net.ChatHistory;
 import com.dbtools.dbeaver.ai.net.HttpTransport;
 import com.dbtools.dbeaver.ai.policy.AiPolicy;
 import com.dbtools.dbeaver.ai.policy.Endpoints;
 import com.dbtools.dbeaver.ai.policy.PolicyLoader;
 import com.dbtools.dbeaver.ai.prefs.AiSettings;
+import com.dbtools.dbeaver.ai.prefs.AgentCatalog;
 import com.dbtools.dbeaver.ai.prefs.PolicyResolver;
 import com.dbtools.dbeaver.ai.sql.CodeFences;
 import com.dbtools.dbeaver.ai.sql.LineDiff;
@@ -31,6 +34,7 @@ import com.dbtools.dbeaver.ai.sql.PromptFactory;
 import com.dbtools.dbeaver.ai.sql.SqlGuard;
 import com.dbtools.dbeaver.ai.sql.SqlRedactor;
 import com.dbtools.dbeaver.ai.update.UpdateChecker;
+import com.dbtools.dbeaver.ai.ui.ChatMarkdown;
 
 /**
  * Минимальный тест-раннер: без JUnit, чтобы в проект не попала ни одна сторонняя библиотека.
@@ -341,20 +345,20 @@ public final class TestRunner {
 
         run("redact/strings", () -> {
             TestRunner.check("литерал ИНН",
-                "SELECT * FROM t WHERE inn = ''",
+                "SELECT * FROM t WHERE inn = '*****'",
                 SqlRedactor.mask("SELECT * FROM t WHERE inn = '7701234567'"));
             TestRunner.check("двойная кавычка внутри литерала",
-                "SELECT ''",
+                "SELECT '*****'",
                 SqlRedactor.mask("SELECT 'it''s'"));
             TestRunner.check("незакрытый литерал: остаток считается данными и отбрасывается",
-                "SELECT ''",
+                "SELECT '*****'",
                 SqlRedactor.mask("SELECT 'abc FROM t"));
             TestRunner.check("пустой литерал", "SELECT ''", SqlRedactor.mask("SELECT ''"));
         });
 
         run("redact/numbers", () -> {
             TestRunner.check("длинное число маскируется",
-                "SELECT * FROM t WHERE amount > ?",
+                "SELECT * FROM t WHERE amount > *****",
                 SqlRedactor.mask("SELECT * FROM t WHERE amount > 123456"));
             TestRunner.check("тип не ломается",
                 "ALTER TABLE t ADD x decimal(18,2)",
@@ -370,6 +374,124 @@ public final class TestRunner {
         run("redact/null", () -> {
             TestRunner.check("null на входе", null, SqlRedactor.mask(null));
         });
+
+        run("redact/routine-and-selection", () -> {
+            SqlRedactor redactor = new SqlRedactor("Участок Север, PACKAGE_TEST");
+            String source = """
+                CREATE FUNCTION demo.f() RETURNS text LANGUAGE plpgsql AS $knfmpBody$
+                BEGIN
+                    -- server.hq.local
+                    PERFORM id FROM demo.items WHERE note = 'knfmp-391 ''chop private''';
+                    RETURN $text$PACKAGE_TEST-000000$text$;
+                END;
+                $knfmpBody$;
+                """;
+            String masked = redactor.sql(source);
+            checkTrue("SQL в теле функции сохранён", masked.contains("PERFORM id FROM demo.items"));
+            checkTrue("литералы, комментарий и метка тела скрыты", List.of(
+                "knfmpBody", "knfmp-391", "chop private", "server.hq.local", "PACKAGE_TEST")
+                .stream().noneMatch(masked::contains));
+            check("частичное выделение литерала",
+                "'*****'", redactor.selection(source, source.indexOf("391"), 3));
+            check("Oracle alternative quote", "SELECT '*****' FROM dual",
+                redactor.sql("SELECT q'[some text's secret]' FROM dual"));
+            checkTrue("литерал внутри массива скрыт",
+                !redactor.sql("SELECT ARRAY['sensitive task data']").contains("sensitive"));
+            check("короткий номер партии скрыт", "SELECT id FROM items WHERE batch_id = *****",
+                redactor.sql("SELECT id FROM items WHERE batch_id = 12"));
+            check("кавычки идентификаторов PostgreSQL сохраняются",
+                "SELECT \"product_id\" FROM \"sales\".\"items\" WHERE note = '*****'",
+                redactor.sql("SELECT \"product_id\" FROM \"sales\".\"items\" WHERE note = 'CHOP_21'", true));
+            checkTrue("секреты в переписке скрыты", List.of("HIDDEN_VALUE", "example.internal",
+                "Участок Север", "CHOP-123").stream().noneMatch(redactor.message(
+                    "API key: HIDDEN_VALUE, host example.internal, Участок Север и CHOP-123")::contains));
+        });
+
+        run("metadata/typed-requests", () -> {
+            check("имя функции распознаётся без @", List.of(
+                new MetadataRequest(MetadataRequest.Kind.ROUTINE, "public.tax_form_details_report")),
+                MetadataRequest.mentions("Что делает FUNCTION public.tax_form_details_report"));
+            check("имя таблицы распознаётся в вопросе", List.of(
+                new MetadataRequest(MetadataRequest.Kind.TABLE, "public.orders")),
+                MetadataRequest.mentions("Покажи структуру таблицы public.orders"));
+            check("теги и email", List.of(
+                new MetadataRequest(MetadataRequest.Kind.ROUTINE, "public.calculate"),
+                new MetadataRequest(MetadataRequest.Kind.TABLE, "sales.orders")),
+                MetadataRequest.mentions("Проверь @routine:public.calculate и @table:sales.orders. user@localhost"));
+            check("модель запрашивает структуру", List.of(
+                new MetadataRequest(MetadataRequest.Kind.TABLE, "sales.orders")),
+                MetadataRequest.fromModel("{\"metadata\":[{\"kind\":\"table\",\"name\":\"sales.orders\"}]}"));
+            check("запрещены SQL, строки и неизвестные поля", List.of(), MetadataRequest.fromModel(
+                "{\"metadata\":[{\"kind\":\"rows\",\"name\":\"select * from sales.orders\",\"limit\":1}]}"));
+            check("строковый литерал и комментарий не считаются ссылками", List.of(
+                new MetadataRequest(MetadataRequest.Kind.TABLE, "sales.orders")),
+                MetadataRequest.dependencies("SELECT 'FROM secret' FROM [sales].[orders] -- FROM hidden"));
+        });
+
+        run("chat/history-roundtrip", () -> {
+            ChatHistory store = new ChatHistory(Files.createTempDirectory("ai-dialogs"));
+            ChatHistory.Dialog first = new ChatHistory.Dialog("scope");
+            first.add(ChatMessage.user("Разбери @public.calculate"));
+            first.add(ChatMessage.assistant("Ответ"));
+            first.setMetadata("CREATE FUNCTION … '*****'");
+            store.save(first);
+            ChatHistory.Dialog reopened = store.load().get(0);
+            check("история открывается после записи", "Разбери @public.calculate", reopened.title());
+            check("маскированный контекст сохраняется", first.metadata(), reopened.metadata());
+            check("ответ сохраняется", "Ответ", reopened.messages().get(1).getContent());
+            check("привязка диалога сохраняется", "scope", reopened.scope());
+            check("история без пользовательского профиля", AgentCatalog.DEFAULT_ID, reopened.agentId());
+            ChatHistory.Dialog custom = new ChatHistory.Dialog("scope", "tune", "Оптимизатор");
+            custom.add(ChatMessage.user("Проверь план"));
+            store.save(custom);
+            ChatHistory.Dialog again = store.load().stream()
+                .filter(dialog -> dialog.agentId().equals("tune")).findFirst().orElseThrow();
+            check("имя агента остаётся в истории", "Оптимизатор", again.agentName());
+        });
+
+        run("chat/markdown-formatting", () -> {
+            String input = """
+                ## Что сделать
+                ### 1. Пометить функцию `STABLE`
+                1. **`gl` (ar UNION ap) не фильтруется**. Скрыто *****.
+                - Итог **важен**
+
+                ```sql
+                ALTER FUNCTION reporting() STABLE;
+                SELECT '*****';
+                ```
+                """;
+            ChatMarkdown.Document rendered = ChatMarkdown.parse(input);
+            checkTrue("заголовки отображаются без маркеров", rendered.text().startsWith(
+                "Что сделать\n1. Пометить функцию STABLE\n1.  gl (ar UNION ap) не фильтруется"));
+            checkTrue("жирный шрифт и код имеют диапазоны", rendered.spans().stream().anyMatch(
+                span -> rendered.text().substring(span.start(), span.start() + span.length()).equals("gl")));
+            checkTrue("код отображается отдельным блоком", rendered.text().contains(
+                "SQL\nALTER FUNCTION reporting() STABLE;\nSELECT '*****';"));
+            checkTrue("маска в прозе сохранена", rendered.text().contains("Скрыто *****."));
+            checkTrue("сырой HTML остаётся текстом", ChatMarkdown.parse("<script>alert(1)</script>")
+                .text().equals("<script>alert(1)</script>"));
+        });
+
+        run("settings/agent-catalog", () -> {
+            Path settingsPath = Files.createTempDirectory("ai-agent-settings").resolve("settings.properties");
+            AiSettings settings = new AiSettings();
+            var optimization = new AgentCatalog.Skill("optimize", "Оптимизация", "Проверяй условия JOIN.");
+            var review = new AgentCatalog.Skill("review", "Ревью", "Ищи проблемы обработки NULL.");
+            var agent = new AgentCatalog.Agent("engineer", "Инженер", "Проверяй индексы.", List.of("optimize"));
+            settings.setAgents(new AgentCatalog(List.of(agent), List.of(optimization, review)));
+            settings.save(settingsPath);
+            AgentCatalog catalog = AiSettings.load(settingsPath).getAgents();
+            check("профили и навыки сохраняются", settings.getAgents(), catalog);
+            String instructions = catalog.instructions(catalog.find("engineer"));
+            checkTrue("используются выбранные навыки", instructions.contains("Проверяй условия JOIN.")
+                && !instructions.contains("Ищи проблемы"));
+            check("удалённый профиль восстанавливается стандартным", AgentCatalog.DEFAULT_AGENT, catalog.find("old"));
+            check("удалённый навык отсоединяется", List.of(),
+                new AgentCatalog(List.of(agent), List.of(review)).find("engineer").skillIds());
+        });
+
+        ChatWorkflowTest.register();
 
         run("guard/classify", () -> {
             TestRunner.check("select", SqlGuard.Kind.READ,
@@ -411,6 +533,7 @@ public final class TestRunner {
             s.setMaskLiterals(false);
             s.setSendSchema(false);
             s.setChatMaxTurns(8);
+            s.setSensitiveTerms("Цех Север, Посылка 51");
             s.save(file);
 
             AiSettings loaded = AiSettings.load(file);
@@ -421,6 +544,7 @@ public final class TestRunner {
             TestRunner.check("maskLiterals", Boolean.FALSE, loaded.isMaskLiterals());
             TestRunner.check("sendSchema", Boolean.FALSE, loaded.isSendSchema());
             TestRunner.check("chatMaxTurns", 8, loaded.getChatMaxTurns());
+            TestRunner.check("правила маскирования", "Цех Север, Посылка 51", loaded.getSensitiveTerms());
         });
 
         run("resolver/settings-win", () -> {
@@ -473,6 +597,28 @@ public final class TestRunner {
             s.setSendSchema(true);
             TestRunner.check("схема включена", Boolean.TRUE,
                 PolicyResolver.resolve(s, new Properties(), null).isSendSchema());
+        });
+
+        run("resolver/privacy-policy", () -> {
+            AiSettings s = new AiSettings();
+            s.setEndpoint("https://model.example.com/v1");
+            s.setModel("m");
+            s.setMaskLiterals(false);
+            s.setSensitiveTerms("USER_SITE");
+            Properties p = new Properties();
+            p.setProperty("ai.mask.literals", "false");
+            p.setProperty("ai.allow.data.samples", "true");
+            p.setProperty("ai.allow.auto.approve", "false");
+            p.setProperty("ai.redact.terms", "ADMIN_SITE");
+            PolicyResolver.Resolution resolved = PolicyResolver.resolve(s, p, null);
+            checkTrue("маскирование обязательно", resolved.policy().isMaskLiterals());
+            checkTrue("политика запрещает строки", !resolved.policy().isAllowDataSamples());
+            checkTrue("администратор отключает авто", !resolved.allowsAutoApproval());
+            check("пользовательские и административные префиксы", "***** *****",
+                new SqlRedactor(resolved.sensitiveTerms()).name("USER_SITE ADMIN_SITE"));
+            p.setProperty("ai.send.schema", "false");
+            checkTrue("администратор отключает контекст без блокировки всех настроек",
+                !PolicyResolver.resolve(s, p, null).isSendSchema());
         });
 
         run("diff/simple", () -> {

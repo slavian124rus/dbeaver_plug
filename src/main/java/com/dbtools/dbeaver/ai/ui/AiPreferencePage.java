@@ -1,6 +1,9 @@
 package com.dbtools.dbeaver.ai.ui;
 
 import org.eclipse.jface.dialogs.MessageDialog;
+import org.eclipse.jface.dialogs.Dialog;
+import org.eclipse.jface.dialogs.IDialogConstants;
+import org.eclipse.jface.dialogs.ProgressMonitorDialog;
 import org.eclipse.jface.preference.PreferencePage;
 import org.eclipse.swt.SWT;
 import org.eclipse.swt.layout.GridData;
@@ -11,6 +14,7 @@ import org.eclipse.swt.widgets.Control;
 import org.eclipse.swt.widgets.Label;
 import org.eclipse.swt.widgets.Spinner;
 import org.eclipse.swt.widgets.Text;
+import org.eclipse.swt.widgets.Shell;
 import org.eclipse.ui.IWorkbench;
 import org.eclipse.ui.IWorkbenchPreferencePage;
 import com.dbtools.dbeaver.ai.AiService;
@@ -28,13 +32,14 @@ public class AiPreferencePage extends PreferencePage implements IWorkbenchPrefer
     private Text modelField;
     private Spinner timeoutSpinner;
     private Spinner turnsSpinner;
-    private Button maskLiterals;
+    private Text sensitiveTermsField;
     private Button sendSchema;
     private Button insecureLoopback;
     private Text systemPromptField;
     private Text updateFeedField;
     private Text apiKeyField;
-    private Button showKey;
+    private ProfileSettings profiles;
+    private Text privacySample;
     private Label sourceLabel;
     private Label keyStateLabel;
 
@@ -43,100 +48,242 @@ public class AiPreferencePage extends PreferencePage implements IWorkbenchPrefer
         setPreferenceStore(null);
     }
 
+    static void openFromChat(Shell parent) {
+        AiPreferencePage page = new AiPreferencePage();
+        page.noDefaultAndApplyButton();
+        new Dialog(parent) {
+            @Override
+            protected boolean isResizable() {
+                return true;
+            }
+
+            @Override
+            protected void configureShell(Shell shell) {
+                super.configureShell(shell);
+                shell.setText("Настройки SQL Assistant");
+            }
+
+            @Override
+            protected Control createDialogArea(Composite parent) {
+                Composite area = (Composite) super.createDialogArea(parent);
+                page.createControl(area);
+                page.getControl().setLayoutData(new GridData(SWT.FILL, SWT.FILL, true, true));
+                return area;
+            }
+
+            @Override
+            protected void createButtonsForButtonBar(Composite parent) {
+                createButton(parent, IDialogConstants.OK_ID, "Сохранить", true);
+                createButton(parent, IDialogConstants.CANCEL_ID, "Отмена", false);
+            }
+
+            @Override
+            protected void okPressed() {
+                if (page.performOk()) {
+                    super.okPressed();
+                }
+            }
+        }.open();
+        page.dispose();
+    }
+
     @Override
     protected Control createContents(Composite parent) {
+        AiService service = AiService.getInstance();
+        profiles = new ProfileSettings(parent.getShell(), service.getSettings().getAgents(), service.isSettingsLocked());
         Composite root = new Composite(parent, SWT.NONE);
-        root.setLayout(new GridLayout(2, false));
+        GridLayout columns = new GridLayout(2, false);
+        columns.marginWidth = 0;
+        columns.horizontalSpacing = 16;
+        root.setLayout(columns);
 
-        sourceLabel = new Label(root, SWT.WRAP);
-        GridData sourceData = new GridData(SWT.FILL, SWT.TOP, true, false);
-        sourceData.horizontalSpan = 2;
-        sourceLabel.setLayoutData(sourceData);
+        var navigation = new org.eclipse.swt.widgets.List(root, SWT.SINGLE | SWT.BORDER);
+        navigation.setItems("Подключение", "Агенты", "Навыки", "Метаданные", "Маскирование", "Обновления");
+        GridData rail = new GridData(SWT.FILL, SWT.FILL, false, true);
+        rail.widthHint = 148;
+        rail.heightHint = 440;
+        navigation.setLayoutData(rail);
 
-        endpointField = addText(root, "Адрес API (base_url, например https://plusvibeapi.com/v1):", 60);
-        modelField = addText(root, "Модель (например gpt-5.6-luna):", 40);
+        var viewport = new org.eclipse.swt.custom.ScrolledComposite(root, SWT.V_SCROLL);
+        GridData viewportData = new GridData(SWT.FILL, SWT.FILL, true, true);
+        viewportData.widthHint = 610;
+        viewportData.heightHint = 490;
+        viewport.setLayoutData(viewportData);
+        viewport.setExpandHorizontal(true);
+        viewport.setExpandVertical(true);
+        Composite stack = new Composite(viewport, SWT.NONE);
+        var layout = new org.eclipse.swt.custom.StackLayout();
+        stack.setLayout(layout);
+        viewport.setContent(stack);
 
-        new Label(root, SWT.NONE).setText("Ключ API:");
-        Composite keyRow = new Composite(root, SWT.NONE);
-        keyRow.setLayout(new GridLayout(2, false));
+        Composite connection = section(stack, "Подключение к модели");
+        createConnection(connection);
+        Composite agents = section(stack, "Агенты");
+        description(agents, "У каждого агента своя задача и набор навыков. Выберите агента в чате или начните с ним новый диалог.");
+        profiles.createAgentPage(agents);
+        Composite skills = section(stack, "Навыки");
+        description(skills, "Навык — текст инструкции для модели. Создайте его здесь или импортируйте Markdown. "
+            + "Содержимое отправляется модели после маскирования вместе с инструкцией агента. "
+            + "Команды и ссылки из навыка остаются текстом.");
+        profiles.createSkillPage(skills);
+        Composite metadata = section(stack, "Метаданные и история");
+        createMetadata(metadata);
+        Composite privacy = section(stack, "Маскирование информации");
+        createPrivacy(privacy);
+        Composite updates = section(stack, "Обновления");
+        createUpdates(updates);
+
+        Control[] pages = {connection, agents, skills, metadata, privacy, updates};
+        Runnable resize = () -> {
+            if (layout.topControl != null) {
+                viewport.setMinHeight(layout.topControl.computeSize(
+                    Math.max(100, viewport.getClientArea().width), SWT.DEFAULT, true).y);
+            }
+        };
+        navigation.addListener(SWT.Selection, event -> {
+            int index = navigation.getSelectionIndex();
+            if (index >= 0) {
+                layout.topControl = pages[index];
+                stack.layout(true, true);
+                viewport.setOrigin(0, 0);
+                resize.run();
+            }
+        });
+        viewport.addListener(SWT.Resize, event -> resize.run());
+        if (service.isSettingsLocked()) {
+            description(agents, "Профили и навыки отключены политикой администратора.");
+        }
+        navigation.select(0);
+        layout.topControl = connection;
+        loadValues();
+        return root;
+    }
+
+    private static Composite section(Composite stack, String title) {
+        Composite page = new Composite(stack, SWT.NONE);
+        GridLayout layout = new GridLayout(2, false);
+        layout.marginWidth = 8;
+        layout.marginHeight = 6;
+        layout.verticalSpacing = 10;
+        page.setLayout(layout);
+        Label heading = new Label(page, SWT.NONE);
+        heading.setFont(org.eclipse.jface.resource.JFaceResources.getHeaderFont());
+        heading.setText(title);
+        heading.setLayoutData(span(SWT.TOP));
+        return page;
+    }
+
+    private static GridData span(int vertical) {
+        GridData data = new GridData(SWT.FILL, vertical, true, false);
+        data.horizontalSpan = 2;
+        return data;
+    }
+
+    private static Label description(Composite page, String text) {
+        Label label = new Label(page, SWT.WRAP);
+        label.setText(text);
+        GridData data = span(SWT.TOP);
+        data.widthHint = 460;
+        label.setLayoutData(data);
+        return label;
+    }
+
+    private void createConnection(Composite page) {
+        sourceLabel = description(page, "");
+        endpointField = addText(page, "Базовый URL", 40);
+        endpointField.setMessage("https://example.com/v1");
+        modelField = addText(page, "Модель", 35);
+
+        new Label(page, SWT.NONE).setText("Ключ API");
+        Composite keyRow = new Composite(page, SWT.NONE);
+        GridLayout keys = new GridLayout(2, false);
+        keys.marginWidth = 0;
+        keys.marginHeight = 0;
+        keyRow.setLayout(keys);
         keyRow.setLayoutData(new GridData(SWT.FILL, SWT.CENTER, true, false));
-
         apiKeyField = new Text(keyRow, SWT.BORDER | SWT.PASSWORD);
-        GridData keyFieldData = new GridData(SWT.FILL, SWT.CENTER, true, false);
-        keyFieldData.widthHint = 420;
-        apiKeyField.setLayoutData(keyFieldData);
-
-        showKey = new Button(keyRow, SWT.CHECK);
-        showKey.setText("показать");
+        apiKeyField.setLayoutData(new GridData(SWT.FILL, SWT.CENTER, true, false));
+        Button showKey = button(keyRow, "Показать", SWT.CHECK, null);
         showKey.addListener(SWT.Selection, event ->
             apiKeyField.setEchoChar(showKey.getSelection() ? '\0' : '\u2022'));
+        keyStateLabel = description(page, "");
 
-        new Label(root, SWT.NONE).setText("Таймаут, мс:");
-        timeoutSpinner = new Spinner(root, SWT.BORDER);
+        new Label(page, SWT.NONE).setText("Таймаут, мс");
+        timeoutSpinner = new Spinner(page, SWT.BORDER);
         timeoutSpinner.setMinimum(1_000);
         timeoutSpinner.setMaximum(600_000);
         timeoutSpinner.setIncrement(5_000);
+        insecureLoopback = addCheck(page, "Разрешить HTTP на локальном адресе");
 
-        new Label(root, SWT.NONE).setText("Глубина истории чата (сообщений):");
-        turnsSpinner = new Spinner(root, SWT.BORDER);
-        turnsSpinner.setMinimum(2);
-        turnsSpinner.setMaximum(60);
-
-        maskLiterals = addCheck(root,
-            "Маскировать значения в SQL (литералы -> '', длинные числа -> ?)");
-        sendSchema = addCheck(root,
-            "Отправлять метаданные схемы (имена таблиц и колонок; строки данных не отправляются)");
-        insecureLoopback = addCheck(root,
-            "Разрешить http для 127.0.0.1 / localhost (только для локальной проверки)");
-
-        new Label(root, SWT.NONE).setText("Системный промпт:");
-        systemPromptField = new Text(root,
-            SWT.BORDER | SWT.MULTI | SWT.V_SCROLL | SWT.WRAP);
-        GridData promptData = new GridData(SWT.FILL, SWT.FILL, true, true);
-        promptData.heightHint = 90;
+        new Label(page, SWT.NONE).setText("Общие инструкции");
+        systemPromptField = new Text(page, SWT.BORDER | SWT.MULTI | SWT.V_SCROLL | SWT.WRAP);
+        GridData promptData = new GridData(SWT.FILL, SWT.TOP, true, false);
+        promptData.heightHint = 78;
         systemPromptField.setLayoutData(promptData);
 
-        updateFeedField = addText(root,
-            "Источник обновлений (папка на сетевом диске или URL latest.json):", 60);
-
-        Composite feedRow = new Composite(root, SWT.NONE);
-        GridData feedData = new GridData(SWT.END, SWT.CENTER, true, false);
-        feedData.horizontalSpan = 2;
-        feedRow.setLayoutData(feedData);
-        feedRow.setLayout(new GridLayout(2, false));
-
-        Button pickFeed = new Button(feedRow, SWT.PUSH);
-        pickFeed.setText("Выбрать папку...");
-        pickFeed.addListener(SWT.Selection, event -> pickUpdateFeed());
-
-        Label feedHint = new Label(feedRow, SWT.NONE);
-        feedHint.setText("(при ручной правке файла используйте / или \\\\)");
-
-        keyStateLabel = new Label(root, SWT.WRAP);
-        GridData keyData = new GridData(SWT.FILL, SWT.TOP, true, false);
-        keyData.horizontalSpan = 2;
-        keyStateLabel.setLayoutData(keyData);
-
-        Composite actions = new Composite(root, SWT.NONE);
-        GridData actionsData = new GridData(SWT.FILL, SWT.CENTER, true, false);
-        actionsData.horizontalSpan = 2;
-        actions.setLayoutData(actionsData);
+        Composite actions = new Composite(page, SWT.NONE);
+        actions.setLayoutData(span(SWT.TOP));
         actions.setLayout(new GridLayout(3, false));
+        button(actions, "Проверить подключение", SWT.PUSH, this::testConnection);
+        button(actions, "Вставить ключ", SWT.PUSH, this::pasteFromClipboard);
+        button(actions, "Удалить ключ", SWT.PUSH, this::clearApiKey);
+    }
 
-        Button clearKey = new Button(actions, SWT.PUSH);
-        clearKey.setText("Удалить сохранённый ключ");
-        clearKey.addListener(SWT.Selection, event -> clearApiKey());
+    private void createMetadata(Composite page) {
+        sendSchema = addCheck(page, "Разрешить чтение структуры базы");
+        description(page, "Доступны список объектов схемы, определения процедур и функций, колонки и ключи. "
+            + "В чате есть ручное подтверждение, автоподтверждение и режим без метаданных. "
+            + "Плагин не читает строки таблиц и не выполняет SQL.");
+        new Label(page, SWT.NONE).setText("Сообщений в контексте");
+        turnsSpinner = new Spinner(page, SWT.BORDER);
+        turnsSpinner.setMinimum(2);
+        turnsSpinner.setMaximum(60);
+        description(page, "Локальная история хранит замаскированную переписку и последний контекст базы.");
+    }
 
-        Button testButton = new Button(actions, SWT.PUSH);
-        testButton.setText("Проверить подключение");
-        testButton.addListener(SWT.Selection, event -> testConnection());
+    private void createPrivacy(Composite page) {
+        description(page, "Перед запросом плагин маскирует выделенный SQL, определения объектов, вопрос, "
+            + "историю, инструкции агента и подключённые навыки. Для SQL сохраняется полезная структура запроса.");
+        description(page, "В SQL скрываются непустые строковые литералы, комментарии и длинные числа. "
+            + "В тексте и именах дополнительно ищутся URL, домены, адреса, токены, пароли и заданные префиксы.");
+        description(page, "Известные префиксы knfmp и chop включены. Добавьте сюда внутренние названия, "
+            + "которые нужно скрывать вне кавычек. Сопоставление работает без учёта регистра. "
+            + "Маска выглядит как *****. Она остаётся видимой в чате, чтобы было понятно, где скрыто значение.");
+        description(page, "Распознавание секретов опирается на известные форматы и заданные слова. "
+            + "Для нестандартных значений добавьте свои правила. Ключ подключения используется для авторизации API.");
+        description(page, "Названия объектов и колонок нужны для разбора структуры и передаются, если не попадают под правила. "
+            + "Редактируемый текст агентов и навыков хранится в локальных настройках. Модель получает обработанный текст.");
+        sensitiveTermsField = addText(page, "Слова и префиксы", 35);
+        sensitiveTermsField.setMessage("Через запятую");
+        description(page, "Предпросмотр: вставьте пример SQL и посмотрите, как он будет выглядеть после обработки. "
+            + "Действующие правила администратора также применяются.");
+        privacySample = new Text(page, SWT.BORDER | SWT.MULTI | SWT.WRAP | SWT.V_SCROLL);
+        GridData sample = span(SWT.TOP);
+        sample.heightHint = 68;
+        privacySample.setLayoutData(sample);
+        privacySample.setText("SELECT id FROM orders WHERE batch = 'chop_demo' AND batch_id = 123456;");
+        button(page, "Проверить локально", SWT.PUSH, this::previewPrivacy).setLayoutData(span(SWT.TOP));
+    }
 
-        Button pasteHint = new Button(actions, SWT.PUSH);
-        pasteHint.setText("Вставить из буфера");
-        pasteHint.addListener(SWT.Selection, event -> pasteFromClipboard());
+    private void previewPrivacy() {
+        String terms = AiService.resolve(stagedSettings()).sensitiveTerms();
+        var redactor = new com.dbtools.dbeaver.ai.sql.SqlRedactor(terms);
+        ContextPreviewDialog.inspect(getShell(), "Предпросмотр маскирования", redactor.sql(privacySample.getText())).open();
+    }
 
-        loadValues();
-        return root;
+    private void createUpdates(Composite page) {
+        updateFeedField = addText(page, "Источник обновлений", 37);
+        description(page, "Укажите сетевую папку или адрес latest.json. Проверка запускается из меню чата.");
+        button(page, "Выбрать папку…", SWT.PUSH, this::pickUpdateFeed).setLayoutData(span(SWT.TOP));
+    }
+
+    private static Button button(Composite parent, String label, int style, Runnable action) {
+        Button button = new Button(parent, style);
+        button.setText(label);
+        if (action != null) {
+            button.addListener(SWT.Selection, event -> action.run());
+        }
+        return button;
     }
 
     private Text addText(Composite parent, String label, int width) {
@@ -166,7 +313,8 @@ public class AiPreferencePage extends PreferencePage implements IWorkbenchPrefer
         modelField.setText(settings.getModel());
         timeoutSpinner.setSelection(Math.max(1_000, settings.getTimeoutMs()));
         turnsSpinner.setSelection(Math.max(2, settings.getChatMaxTurns()));
-        maskLiterals.setSelection(settings.isMaskLiterals());
+        sensitiveTermsField.setText(locked ? service.getResolution().sensitiveTerms()
+            : settings.getSensitiveTerms().replaceAll("[\\r\\n]+", ", "));
         sendSchema.setSelection(settings.isSendSchema());
         insecureLoopback.setSelection(settings.isAllowInsecureLoopback());
         systemPromptField.setText(settings.getSystemPrompt());
@@ -178,7 +326,7 @@ public class AiPreferencePage extends PreferencePage implements IWorkbenchPrefer
         modelField.setEnabled(!locked);
         timeoutSpinner.setEnabled(!locked);
         turnsSpinner.setEnabled(!locked);
-        maskLiterals.setEnabled(!locked);
+        sensitiveTermsField.setEnabled(!locked);
         sendSchema.setEnabled(!locked);
         insecureLoopback.setEnabled(!locked);
         systemPromptField.setEnabled(!locked);
@@ -200,9 +348,13 @@ public class AiPreferencePage extends PreferencePage implements IWorkbenchPrefer
     }
 
     private void clearApiKey() {
+        if (!MessageDialog.openQuestion(getShell(), "Удалить ключ API", "Удалить ключ из хранилища DBeaver?")) {
+            return;
+        }
         try {
             SecretStore.clearApiKey();
-            loadValues();
+            apiKeyField.setText("");
+            keyStateLabel.setText(keyStatusText());
         } catch (Exception e) {
             MessageDialog.openError(getShell(), "AI",
                 "Не удалось удалить ключ: " + e.getMessage());
@@ -239,27 +391,33 @@ public class AiPreferencePage extends PreferencePage implements IWorkbenchPrefer
     }
 
     private void testConnection() {
-        applySettings();
-        AiService.reload();
-        AiService service = AiService.getInstance();
+        AiService service = AiService.preview(stagedSettings(), apiKeyField.getText().strip());
         if (!service.getPolicy().isEnabled()) {
             MessageDialog.openWarning(getShell(), "AI",
                 "Настройки неполные: " + service.getPolicy().getProblem());
             return;
         }
         try {
-            String reply = service.getClient().chat("preferences",
-                java.util.List.of(com.dbtools.dbeaver.ai.net.ChatMessage.user(
-                    "Ответь одним словом: ok")));
-            MessageDialog.openInformation(getShell(), "AI",
-                "Подключение работает. Ответ модели: " + reply);
-        } catch (Exception e) {
+            new ProgressMonitorDialog(getShell()).run(true, false, monitor -> {
+                monitor.beginTask("Проверка подключения к модели…", org.eclipse.core.runtime.IProgressMonitor.UNKNOWN);
+                try {
+                    service.getClient().complete("preferences", "", "Ответь одним словом: ok");
+                } catch (com.dbtools.dbeaver.ai.net.AiException e) {
+                    throw new java.lang.reflect.InvocationTargetException(e);
+                } finally {
+                    monitor.done();
+                }
+            });
+            MessageDialog.openInformation(getShell(), "AI", "Подключение работает.");
+        } catch (java.lang.reflect.InvocationTargetException e) {
             MessageDialog.openError(getShell(), "AI",
-                "Не удалось подключиться: " + e.getMessage());
+                "Не удалось подключиться. " + service.redactor().text(e.getCause().getMessage()));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 
-    private void applySettings() {
+    private AiSettings stagedSettings() {
         AiSettings settings = AiSettings.load();
         boolean locked = AiService.getInstance().isSettingsLocked();
         if (!locked) {
@@ -267,17 +425,25 @@ public class AiPreferencePage extends PreferencePage implements IWorkbenchPrefer
             settings.setModel(modelField.getText());
             settings.setTimeoutMs(timeoutSpinner.getSelection());
             settings.setChatMaxTurns(turnsSpinner.getSelection());
-            settings.setMaskLiterals(maskLiterals.getSelection());
+            settings.setSensitiveTerms(sensitiveTermsField.getText());
             settings.setSendSchema(sendSchema.getSelection());
             settings.setAllowInsecureLoopback(insecureLoopback.getSelection());
             settings.setSystemPrompt(systemPromptField.getText());
+            settings.setAgents(profiles.values());
         }
         settings.setUpdateFeed(updateFeedField.getText());
+        return settings;
+    }
+
+    @Override
+    public boolean performOk() {
+        AiSettings settings = stagedSettings();
         try {
             settings.save();
         } catch (Exception e) {
             MessageDialog.openError(getShell(), "AI",
                 "Не удалось сохранить настройки: " + e.getMessage());
+            return false;
         }
 
         // ключ сохраняется отдельно — в защищённое хранилище ОС, не в файл
@@ -289,13 +455,9 @@ public class AiPreferencePage extends PreferencePage implements IWorkbenchPrefer
             } catch (Exception e) {
                 MessageDialog.openError(getShell(), "AI",
                     "Не удалось сохранить ключ: " + e.getMessage());
+                return false;
             }
         }
-    }
-
-    @Override
-    public boolean performOk() {
-        applySettings();
         AiService.reload();
         return true;
     }
@@ -309,7 +471,7 @@ public class AiPreferencePage extends PreferencePage implements IWorkbenchPrefer
         modelField.setText("");
         timeoutSpinner.setSelection(120_000);
         turnsSpinner.setSelection(12);
-        maskLiterals.setSelection(true);
+        sensitiveTermsField.setText("");
         sendSchema.setSelection(true);
         insecureLoopback.setSelection(false);
         systemPromptField.setText("");

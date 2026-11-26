@@ -28,12 +28,17 @@ public final class PolicyResolver {
         private final AiPolicy policy;
         private final boolean locked;
         private final boolean sendSchema;
+        private final boolean allowAutoApproval;
+        private final String sensitiveTerms;
         private final String source;
 
-        Resolution(AiPolicy policy, boolean locked, boolean sendSchema, String source) {
+        Resolution(AiPolicy policy, boolean locked, boolean sendSchema, boolean allowAutoApproval,
+                   String sensitiveTerms, String source) {
             this.policy = policy;
             this.locked = locked;
             this.sendSchema = sendSchema;
+            this.allowAutoApproval = allowAutoApproval;
+            this.sensitiveTerms = sensitiveTerms;
             this.source = source;
         }
 
@@ -47,6 +52,14 @@ public final class PolicyResolver {
 
         public boolean isSendSchema() {
             return sendSchema;
+        }
+
+        public boolean allowsAutoApproval() {
+            return allowAutoApproval;
+        }
+
+        public String sensitiveTerms() {
+            return sensitiveTerms;
         }
 
         public String source() {
@@ -80,11 +93,12 @@ public final class PolicyResolver {
             hosts.add(endpointHost);
         }
 
-        boolean mask = locked ? bool(p, "ai.mask.literals", true) : s.isMaskLiterals();
         boolean insecureLoopback = locked
             ? bool(p, "ai.allow.insecure.loopback", false) : s.isAllowInsecureLoopback();
-        boolean sendSchema = locked
-            ? bool(p, "ai.send.schema", true) : s.isSendSchema();
+        boolean sendSchema = bool(p, "ai.send.schema", true) && (locked || s.isSendSchema());
+        boolean allowAutoApproval = sendSchema && bool(p, "ai.allow.auto.approve", true);
+        String sensitiveTerms = p.getProperty("ai.redact.terms", "")
+            + (locked ? "" : "\n" + s.getSensitiveTerms());
 
         int timeout = locked ? num(p, "ai.timeout.ms", 120_000) : s.getTimeoutMs();
         String systemPrompt = locked
@@ -98,8 +112,8 @@ public final class PolicyResolver {
             timeout,
             num(p, "ai.max.payload.bytes", 262_144),
             num(p, "ai.max.context.chars", 12_000),
-            mask,
-            bool(p, "ai.allow.data.samples", false),
+            true,
+            false,
             auditPath(p),
             systemPrompt,
             insecureLoopback);
@@ -110,9 +124,10 @@ public final class PolicyResolver {
                 ? " Укажите адрес API и модель: Window -> Preferences -> AI Assistant."
                 : "";
             return new Resolution(AiPolicy.disabled(String.join("; ", problems) + hint),
-                locked, sendSchema, describe(policyPath, locked));
+                locked, sendSchema, allowAutoApproval, sensitiveTerms, describe(policyPath, locked));
         }
-        return new Resolution(policy, locked, sendSchema, describe(policyPath, locked));
+        return new Resolution(policy, locked, sendSchema, allowAutoApproval, sensitiveTerms,
+            describe(policyPath, locked));
     }
 
     private static String describe(Path policyPath, boolean locked) {
