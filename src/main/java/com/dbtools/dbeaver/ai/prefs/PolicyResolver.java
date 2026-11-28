@@ -29,17 +29,21 @@ public final class PolicyResolver {
         private final boolean locked;
         private final boolean sendSchema;
         private final boolean allowAutoApproval;
+        private final boolean removeSqlComments;
         private final String sensitiveTerms;
         private final String source;
+        private final int contextTokens;
 
         Resolution(AiPolicy policy, boolean locked, boolean sendSchema, boolean allowAutoApproval,
-                   String sensitiveTerms, String source) {
+                   boolean removeSqlComments, String sensitiveTerms, String source, int contextTokens) {
             this.policy = policy;
             this.locked = locked;
             this.sendSchema = sendSchema;
             this.allowAutoApproval = allowAutoApproval;
+            this.removeSqlComments = removeSqlComments;
             this.sensitiveTerms = sensitiveTerms;
             this.source = source;
+            this.contextTokens = contextTokens;
         }
 
         public AiPolicy policy() {
@@ -62,8 +66,16 @@ public final class PolicyResolver {
             return sensitiveTerms;
         }
 
+        public boolean removesSqlComments() {
+            return removeSqlComments;
+        }
+
         public String source() {
             return source;
+        }
+
+        public int contextTokens() {
+            return contextTokens;
         }
     }
 
@@ -72,6 +84,9 @@ public final class PolicyResolver {
         AiSettings s = settings == null ? new AiSettings() : settings;
         Properties p = fileProps == null ? new Properties() : fileProps;
         boolean locked = bool(p, "ai.lock.settings", false);
+        int contextTokens = locked
+            ? AiSettings.normalizeContextTokens(num(p, "ai.context.tokens", AiSettings.DEFAULT_CONTEXT_TOKENS))
+            : s.getContextTokens();
 
         String endpoint = locked
             ? text(p.getProperty("ai.endpoint"))
@@ -97,6 +112,7 @@ public final class PolicyResolver {
             ? bool(p, "ai.allow.insecure.loopback", false) : s.isAllowInsecureLoopback();
         boolean sendSchema = bool(p, "ai.send.schema", true) && (locked || s.isSendSchema());
         boolean allowAutoApproval = sendSchema && bool(p, "ai.allow.auto.approve", true);
+        boolean removeSqlComments = locked ? bool(p, "ai.remove.sql.comments", true) : s.isRemoveSqlComments();
         String sensitiveTerms = p.getProperty("ai.redact.terms", "")
             + (locked ? "" : "\n" + s.getSensitiveTerms());
 
@@ -110,7 +126,7 @@ public final class PolicyResolver {
             model,
             hosts,
             timeout,
-            num(p, "ai.max.payload.bytes", 262_144),
+            num(p, "ai.max.payload.bytes", locked ? 262_144 : 4_194_304),
             num(p, "ai.max.context.chars", 12_000),
             true,
             false,
@@ -124,10 +140,11 @@ public final class PolicyResolver {
                 ? " Укажите адрес API и модель: Window -> Preferences -> AI Assistant."
                 : "";
             return new Resolution(AiPolicy.disabled(String.join("; ", problems) + hint),
-                locked, sendSchema, allowAutoApproval, sensitiveTerms, describe(policyPath, locked));
+                locked, sendSchema, allowAutoApproval, removeSqlComments, sensitiveTerms,
+                describe(policyPath, locked), contextTokens);
         }
-        return new Resolution(policy, locked, sendSchema, allowAutoApproval, sensitiveTerms,
-            describe(policyPath, locked));
+        return new Resolution(policy, locked, sendSchema, allowAutoApproval, removeSqlComments, sensitiveTerms,
+            describe(policyPath, locked), contextTokens);
     }
 
     private static String describe(Path policyPath, boolean locked) {

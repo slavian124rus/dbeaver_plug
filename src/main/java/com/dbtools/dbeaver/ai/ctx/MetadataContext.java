@@ -55,11 +55,29 @@ public record MetadataContext(DBCExecutionContext execution, DBSObject selected)
     }
 
     static boolean isPostgres(DBCExecutionContext context) {
-        if (context == null || !context.getDataSource().getContainer().isConnected()) {
-            return false;
+        return "PostgreSQL".equalsIgnoreCase(databaseProduct(context));
+    }
+
+    static boolean isMysql(DBCExecutionContext context) {
+        String product = databaseProduct(context);
+        return "MySQL".equalsIgnoreCase(product) || "MariaDB".equalsIgnoreCase(product);
+    }
+
+    private static String databaseProduct(DBCExecutionContext context) {
+        var source = context == null ? null : context.getDataSource();
+        if (source == null || source.getContainer() == null || !source.getContainer().isConnected()) {
+            return "";
         }
-        var info = context.getDataSource().getInfo();
-        return info != null && "PostgreSQL".equalsIgnoreCase(info.getDatabaseProductName());
+        var info = source.getInfo();
+        return info == null ? "" : info.getDatabaseProductName();
+    }
+
+    public boolean postgresSql() {
+        return isPostgres(execution);
+    }
+
+    public boolean mysqlSql() {
+        return isMysql(execution);
     }
 
     public String connectionId() {
@@ -129,7 +147,7 @@ public record MetadataContext(DBCExecutionContext execution, DBSObject selected)
                     }
                     if (object instanceof DBSProcedure routine) {
                         append(result, routine(routine, request, redactor, dependencies,
-                            isPostgres(execution), monitor), limit);
+                            postgresSql(), mysqlSql(), monitor), limit);
                     } else if (object instanceof DBSTable table) {
                         append(result, table(table, request, redactor, monitor), limit);
                     }
@@ -292,7 +310,7 @@ public record MetadataContext(DBCExecutionContext execution, DBSObject selected)
     }
 
     private static String routine(DBSProcedure routine, MetadataRequest request, SqlRedactor redactor,
-                                  Set<MetadataRequest> dependencies, boolean postgres,
+                                  Set<MetadataRequest> dependencies, boolean postgres, boolean mysql,
                                   DBRProgressMonitor monitor) {
         StringBuilder result = new StringBuilder("\n").append(routine.getProcedureType()).append(' ')
             .append(redactor.name(request.name())).append('\n');
@@ -311,7 +329,7 @@ public record MetadataContext(DBCExecutionContext execution, DBSObject selected)
         }
         if (routine instanceof DBPScriptObject source && !monitor.isCanceled()) {
             try {
-                String definition = redactor.sql(source.getObjectDefinitionText(monitor, Map.of()), postgres);
+                String definition = redactor.sql(source.getObjectDefinitionText(monitor, Map.of()), postgres, mysql);
                 if (definition != null && !definition.isBlank()) {
                     for (MetadataRequest dependency : MetadataRequest.dependencies(definition)) {
                         if (dependency.kind() == MetadataRequest.Kind.TABLE && !dependency.name().contains(".")

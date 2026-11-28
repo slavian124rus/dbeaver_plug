@@ -126,9 +126,10 @@ public final class EditorContext {
 
     public String maskedSql(SqlRedactor redactor, boolean preserveIdentifiers) {
         boolean postgres = preserveIdentifiers && MetadataContext.isPostgres(executionContext);
+        boolean mysql = MetadataContext.isMysql(executionContext);
         return selectionOnly && document != null
-            ? redactor.selection(document, selectionOffset, selectionLength, postgres)
-            : redactor.sql(sql, postgres);
+            ? redactor.selection(document, selectionOffset, selectionLength, postgres, mysql)
+            : redactor.sql(sql, postgres, mysql);
     }
 
     public boolean isSelectionOnly() {

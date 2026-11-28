@@ -34,6 +34,9 @@ import com.dbtools.dbeaver.ai.ctx.MetadataContext;
 import com.dbtools.dbeaver.ai.ctx.MetadataRequest;
 import com.dbtools.dbeaver.ai.json.MiniJson;
 import com.dbtools.dbeaver.ai.net.AiClient;
+import com.dbtools.dbeaver.ai.net.ChatContext;
+import com.dbtools.dbeaver.ai.net.ChatMessage;
+import com.dbtools.dbeaver.ai.sql.SqlRedactor;
 import com.dbtools.dbeaver.ai.net.ChatWorkflow;
 import com.dbtools.dbeaver.ai.prefs.AiSettings;
 import com.dbtools.dbeaver.ai.prefs.PolicyResolver;
@@ -60,6 +63,8 @@ final class ChatWorkflowTest {
                 && payload.contains("sales.labels") && payload.contains("orders_pk") && payload.contains("int4"));
             checkTrue("чувствительные литералы и комментарии в определении скрыты",
                 payload.contains("*****") && !payload.contains("knfmp_value") && !payload.contains("hidden-host"));
+            checkTrue("маркеры комментариев из каталога не отправлены",
+                !payload.contains("-- *****") && !payload.contains("/* ***** */"));
             checkTrue("контекст доступен для просмотра", ui.context.contains("CREATE FUNCTION sales.calculate"));
         });
 
@@ -95,6 +100,21 @@ final class ChatWorkflowTest {
             workflow(db, model, ui, false, true).run("Объясни", null, List.of(), List.of(), "saved_context");
             check("метаданные отключены", 0, db.sources.get() + db.tables.get());
             checkTrue("старый контекст не передаётся", !model.lastBody().contains("saved_context"));
+        });
+
+        run("workflow/strip-comments-from-cached-context", () -> {
+            Fixture db = new Fixture();
+            Interaction ui = new Interaction(true, true);
+            FakeTransport model = new FakeTransport(200, response("Ответ"));
+            workflow(db, model, ui, true, false).run("SELECT 1 -- QUESTION_PRIVATE", null, List.of(),
+                List.of(ChatMessage.user("Вот запрос\n```sql\nSELECT 2 /* HISTORY_PRIVATE */\n```"),
+                    ChatMessage.assistant("Проверил")), "SELECT 3 -- METADATA_PRIVATE", "",
+                "Сводка\n-- SUMMARY_PRIVATE");
+            String payload = model.lastBody();
+            checkTrue("запрос, история, метаданные и сводка отфильтрованы",
+                !payload.contains("_PRIVATE") && payload.contains("SELECT 1") && payload.contains("SELECT 2")
+                    && payload.contains("SELECT 3") && payload.contains("Сводка"));
+            checkTrue("предпросмотр использует очищенный контекст", !ui.preview.contains("_PRIVATE"));
         });
 
         run("workflow/no-connection", () -> {
@@ -156,6 +176,48 @@ final class ChatWorkflowTest {
                 model.lastBody().contains("Проверь индексы."));
             checkTrue("инструкции прошли маскирование", model.lastBody().contains("*****")
                 && !model.lastBody().contains("knfmp_hidden"));
+        });
+
+        run("workflow/context-window-and-selected-model", () -> {
+            AiSettings settings = new AiSettings();
+            settings.setEndpoint("https://model.example.com/v1");
+            settings.setModel("primary");
+            var resolution = PolicyResolver.resolve(settings, new Properties(), null);
+            FakeTransport model = new FakeTransport(200, response("Ответ"), 200, response("Ответ"));
+            var client = new AiClient(resolution.policy(), model, new AuditLog(null), () -> null)
+                .withModel("second");
+            var context = new MetadataContext(null, null);
+            List<ChatMessage> history = List.of(ChatMessage.user("OLD_MARKER " + "abcd ".repeat(180_000)),
+                ChatMessage.assistant("OLD_ANSWER"), ChatMessage.user("NEW_MARKER"));
+            new ChatWorkflow(client, resolution, context, false, false, new Interaction(true, true),
+                monitor(), 256_000).run("Вопрос", null, List.of(), history, "", "", "Готовая сводка");
+            checkTrue("большое окно сохраняет историю больше 256 КиБ",
+                model.lastBody().contains("OLD_MARKER") && model.lastBody().contains("NEW_MARKER"));
+            checkTrue("в JSON идентификатор выбранной модели и резерв ответа",
+                model.lastBody().contains("\"model\":\"second\"") && model.lastBody().contains("\"max_tokens\":4096"));
+            new ChatWorkflow(client, resolution, context, false, false, new Interaction(true, true),
+                monitor(), 2_048).run("Вопрос", null, List.of(), history, "", "", "Готовая сводка");
+            checkTrue("малое окно отбрасывает старый ход целиком",
+                !model.lastBody().contains("OLD_MARKER") && !model.lastBody().contains("OLD_ANSWER")
+                    && model.lastBody().contains("NEW_MARKER") && model.lastBody().contains("Готовая сводка"));
+        });
+
+        run("workflow/compaction-merges-chunks-and-masks-summary", () -> {
+            AiSettings settings = new AiSettings();
+            settings.setEndpoint("https://model.example.com/v1");
+            settings.setModel("fixture");
+            var resolution = PolicyResolver.resolve(settings, new Properties(), null);
+            FakeTransport model = new FakeTransport(200, response("Первая часть knfmp_hidden"),
+                200, response("Объединённая сводка"));
+            var client = new AiClient(resolution.policy(), model, new AuditLog(null), () -> null);
+            String summary = ChatContext.compact(client, 2_048, "test", "Начальная сводка",
+                List.of(ChatMessage.user("abcd ".repeat(1_600) + "END_MARKER")),
+                new SqlRedactor(""), () -> false);
+            check("сводка второго запроса", "Объединённая сводка", summary);
+            check("длинное сообщение разбито", 2, model.calls());
+            checkTrue("в следующий запрос попали сводка и остаток сообщения",
+                model.lastBody().contains("Первая часть *****") && model.lastBody().contains("END_MARKER")
+                    && !model.lastBody().contains("knfmp_hidden"));
         });
     }
 

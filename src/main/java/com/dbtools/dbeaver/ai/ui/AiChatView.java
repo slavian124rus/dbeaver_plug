@@ -1,12 +1,10 @@
 package com.dbtools.dbeaver.ai.ui;
 
 import java.io.IOException;
-import java.time.ZoneId;
-import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
@@ -29,6 +27,7 @@ import org.eclipse.swt.widgets.Combo;
 import org.eclipse.swt.widgets.Composite;
 import org.eclipse.swt.widgets.Display;
 import org.eclipse.swt.widgets.Label;
+import org.eclipse.swt.widgets.ProgressBar;
 import org.eclipse.swt.widgets.TabFolder;
 import org.eclipse.swt.widgets.TabItem;
 import org.eclipse.swt.widgets.Text;
@@ -37,6 +36,7 @@ import org.eclipse.ui.IWorkbenchPage;
 import org.eclipse.ui.PartInitException;
 import org.eclipse.ui.PlatformUI;
 import org.eclipse.ui.part.ViewPart;
+import org.jkiss.dbeaver.model.DBPContextProvider;
 import org.jkiss.dbeaver.model.navigator.DBNDatabaseNode;
 import org.jkiss.dbeaver.model.runtime.DefaultProgressMonitor;
 import org.jkiss.dbeaver.model.struct.DBSObject;
@@ -47,20 +47,19 @@ import com.dbtools.dbeaver.ai.audit.AuditLog;
 import com.dbtools.dbeaver.ai.ctx.EditorContext;
 import com.dbtools.dbeaver.ai.ctx.MetadataContext;
 import com.dbtools.dbeaver.ai.ctx.MetadataRequest;
+import com.dbtools.dbeaver.ai.net.ChatContext;
 import com.dbtools.dbeaver.ai.net.ChatHistory;
 import com.dbtools.dbeaver.ai.net.ChatMessage;
 import com.dbtools.dbeaver.ai.net.ChatWorkflow;
 import com.dbtools.dbeaver.ai.prefs.AiSettings;
 import com.dbtools.dbeaver.ai.prefs.AgentCatalog;
+import com.dbtools.dbeaver.ai.prefs.ModelProfile;
 import com.dbtools.dbeaver.ai.sql.SqlRedactor;
 import com.dbtools.dbeaver.ai.update.UpdateChecker;
 
 /** Чат, локальная история и подтверждения запросов структуры. */
 public final class AiChatView extends ViewPart {
     public static final String ID = "com.dbtools.dbeaver.ai.view.chat";
-    private static final DateTimeFormatter DATE = DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm")
-        .withZone(ZoneId.systemDefault());
-
     private final ChatHistory repository = new ChatHistory(AiSettings.defaultPath()
         .toAbsolutePath().resolveSibling("dialogs"));
     private final List<ChatHistory.Dialog> dialogs = new ArrayList<>();
@@ -71,9 +70,7 @@ public final class AiChatView extends ViewPart {
     private final Object approvalLock = new Object();
     private String storageProblem = "";
     private ChatTranscript transcript;
-    private org.eclipse.swt.widgets.List history;
-    private Text filter;
-    private List<ChatHistory.Dialog> visibleDialogs = List.of();
+    private ChatHistoryPanel history;
     private TabFolder tabs;
     private Label title;
     private Label status;
@@ -87,7 +84,13 @@ public final class AiChatView extends ViewPart {
     private Button stop;
     private Combo approval;
     private Combo agentSelector;
+    private Combo modelSelector;
+    private Label contextUsage;
+    private ProgressBar contextBar;
+    private Button compact;
     private List<AgentCatalog.Agent> availableAgents = List.of();
+    private List<ModelProfile> availableModels = List.of();
+    private AiService selectorService;
 
     @Override
     public void createPartControl(Composite parent) {
@@ -99,11 +102,13 @@ public final class AiChatView extends ViewPart {
         brand.setLayoutData(new GridData(SWT.FILL, SWT.CENTER, true, false));
         button(header, "Новый диалог", this::newDialog);
         settings = button(header, "Настройки", this::openPreferences);
+        createContextToolbar(parent);
 
         tabs = new TabFolder(parent, SWT.NONE);
         tabs.setLayoutData(new GridData(SWT.FILL, SWT.FILL, true, true));
         createChatTab();
         createHistoryTab();
+        tabs.addListener(SWT.Selection, event -> refreshHistory());
         getViewSite().getActionBars().getMenuManager().add(new Action("Проверить маскирование SQL") {
             @Override
             public void run() {
@@ -130,8 +135,8 @@ public final class AiChatView extends ViewPart {
         } catch (IOException e) {
             storageProblem = "История недоступна";
         }
-        active = dialogs.isEmpty() ? new ChatHistory.Dialog("") : dialogs.get(0);
-        refreshAgents();
+        active = dialogs.isEmpty() ? draftFor(AiService.getInstance().agents().initialAgent(), "") : dialogs.get(0);
+        refreshSelectors();
         refreshHistory();
         render();
         refreshControls();
@@ -139,26 +144,12 @@ public final class AiChatView extends ViewPart {
 
     private void createChatTab() {
         Composite panel = tab("Диалог");
-        Composite conversation = row(panel, 2);
+        Composite conversation = row(panel, 1);
         title = new Label(conversation, SWT.NONE);
         title.setFont(JFaceResources.getBannerFont());
         title.setLayoutData(new GridData(SWT.FILL, SWT.CENTER, true, false));
-        agentSelector = new Combo(conversation, SWT.READ_ONLY | SWT.DROP_DOWN);
-        GridData agentWidth = new GridData(SWT.END, SWT.CENTER, false, false);
-        agentWidth.widthHint = 156;
-        agentSelector.setLayoutData(agentWidth);
-        agentSelector.setToolTipText("Агент текущего диалога. Выбор другого агента открывает новый диалог.");
-        agentSelector.addListener(SWT.Selection, event -> changeAgent());
         transcript = new ChatTranscript(panel);
         transcript.setLayoutData(new GridData(SWT.FILL, SWT.FILL, true, true));
-
-        Composite context = row(panel, 4);
-        selectSource = button(context, "Подключение", this::chooseConnection);
-        addObject = button(context, "Каталог", this::browseCatalog);
-        viewContext = button(context, "Контекст", this::showContext);
-        attachCode = new Button(context, SWT.CHECK);
-        attachCode.setText("Выделенный SQL");
-        attachCode.setToolTipText("Приложить выделение активного SQL-редактора. Код будет замаскирован.");
 
         input = new Text(panel, SWT.BORDER | SWT.MULTI | SWT.V_SCROLL | SWT.WRAP);
         GridData composer = new GridData(SWT.FILL, SWT.CENTER, true, false);
@@ -181,6 +172,25 @@ public final class AiChatView extends ViewPart {
         });
         input.addModifyListener(event -> refreshControls());
 
+        Composite selectors = row(panel, 2);
+        agentSelector = new Combo(selectors, SWT.READ_ONLY | SWT.DROP_DOWN);
+        agentSelector.setLayoutData(new GridData(136, SWT.DEFAULT));
+        agentSelector.setToolTipText("Агент для следующего запроса");
+        agentSelector.addListener(SWT.Selection, event -> changeAgent());
+        modelSelector = new Combo(selectors, SWT.READ_ONLY | SWT.DROP_DOWN);
+        GridData modelWidth = new GridData(SWT.FILL, SWT.CENTER, true, false);
+        modelWidth.widthHint = 150;
+        modelSelector.setLayoutData(modelWidth);
+        modelSelector.setToolTipText("Модель для следующего запроса");
+        modelSelector.addListener(SWT.Selection, event -> {
+            int index = modelSelector.getSelectionIndex();
+            if (index >= 0) {
+                active.setModelProfileId(index == 0 ? "" : availableModels.get(index - 1).id());
+                saveDialog(active);
+                refreshControls();
+            }
+        });
+
         Composite actions = row(panel, 4);
         approval = new Combo(actions, SWT.DROP_DOWN | SWT.READ_ONLY);
         approval.setItems("Вручную", "Автоподтверждение", "Без метаданных");
@@ -202,16 +212,30 @@ public final class AiChatView extends ViewPart {
         status.setLayoutData(new GridData(SWT.FILL, SWT.CENTER, true, false));
     }
 
+    private void createContextToolbar(Composite parent) {
+        Composite usage = row(parent, 3);
+        contextUsage = new Label(usage, SWT.NONE);
+        contextUsage.setLayoutData(new GridData(150, SWT.DEFAULT));
+        contextBar = new ProgressBar(usage, SWT.HORIZONTAL);
+        GridData barWidth = new GridData(SWT.FILL, SWT.CENTER, true, false);
+        barWidth.widthHint = 44;
+        contextBar.setLayoutData(barWidth);
+        compact = button(usage, "Сжать контекст", this::compactContext);
+        compact.setToolTipText("Создать сводку переписки выбранной моделью");
+
+        Composite context = row(parent, 4);
+        selectSource = button(context, "Подключение", this::chooseConnection);
+        addObject = button(context, "Каталог", this::browseCatalog);
+        viewContext = button(context, "Контекст", this::showContext);
+        attachCode = new Button(context, SWT.CHECK);
+        attachCode.setText("Выделенный SQL");
+        attachCode.setToolTipText("Приложить выделение активного SQL-редактора. Код будет замаскирован.");
+        attachCode.addListener(SWT.Selection, event -> refreshControls());
+    }
+
     private void createHistoryTab() {
-        Composite panel = tab("История");
-        filter = new Text(panel, SWT.SEARCH | SWT.ICON_SEARCH | SWT.ICON_CANCEL | SWT.BORDER);
-        filter.setLayoutData(new GridData(SWT.FILL, SWT.CENTER, true, false));
-        filter.setMessage("Найти диалог");
-        filter.addModifyListener(event -> refreshHistory());
-        history = new org.eclipse.swt.widgets.List(panel, SWT.BORDER | SWT.V_SCROLL | SWT.H_SCROLL);
+        history = new ChatHistoryPanel(tab("История"), this::openHistory);
         history.setLayoutData(new GridData(SWT.FILL, SWT.FILL, true, true));
-        history.addListener(SWT.DefaultSelection, event -> openHistory());
-        button(panel, "Открыть диалог", this::openHistory);
     }
 
     private Composite tab(String name) {
@@ -247,25 +271,32 @@ public final class AiChatView extends ViewPart {
     }
 
     private void newDialog() {
-        active = draftFor(AiService.getInstance().agents().find(active.agentId()));
+        active = draftFor(AiService.getInstance().agents().find(active.agentId()), active.modelProfileId());
         input.setText("");
         showChat();
     }
 
-    private ChatHistory.Dialog draftFor(AgentCatalog.Agent agent) {
-        return new ChatHistory.Dialog("", agent.id(), AiService.getInstance().redactor().name(agent.name()));
+    private ChatHistory.Dialog draftFor(AgentCatalog.Agent agent, String profileId) {
+        var dialog = new ChatHistory.Dialog("", agent.id(), AiService.getInstance().redactor().name(agent.name()));
+        dialog.setModelProfileId(profileId);
+        return dialog;
     }
 
     private void changeAgent() {
         int index = agentSelector.getSelectionIndex();
         if (index >= 0 && !availableAgents.get(index).id().equals(active.agentId())) {
-            active = draftFor(availableAgents.get(index));
-            showChat();
+            var agent = availableAgents.get(index);
+            active.setAgent(agent.id(), AiService.getInstance().redactor().name(agent.name()));
+            saveDialog(active);
+            refreshHistory();
+            refreshControls();
         }
     }
 
-    private void refreshAgents() {
-        availableAgents = AiService.getInstance().agents().available();
+    private void refreshSelectors() {
+        AiService service = AiService.getInstance();
+        selectorService = service;
+        availableAgents = service.agents().available();
         agentSelector.setItems(availableAgents.stream().map(AgentCatalog.Agent::name).toArray(String[]::new));
         int selected = 0;
         for (int i = 0; i < availableAgents.size(); i++) {
@@ -275,44 +306,40 @@ public final class AiChatView extends ViewPart {
             }
         }
         agentSelector.select(selected);
+        availableModels = service.models();
+        String defaultModel = service.getPolicy().getModel();
+        var names = new ArrayList<String>();
+        names.add(defaultModel == null || defaultModel.isBlank() ? "Основная модель" : defaultModel);
+        availableModels.forEach(model -> names.add(model.name()));
+        modelSelector.setItems(names.toArray(String[]::new));
+        modelSelector.select(0);
+        for (int i = 0; i < availableModels.size(); i++) {
+            if (availableModels.get(i).id().equals(active.modelProfileId())) {
+                modelSelector.select(i + 1);
+                break;
+            }
+        }
     }
 
-    private void openHistory() {
-        int index = history.getSelectionIndex();
-        if (index >= 0 && index < visibleDialogs.size()) {
-            active = visibleDialogs.get(index);
+    private void openHistory(ChatHistory.Dialog dialog) {
+        if (active != dialog) {
+            active = dialog;
             input.setText("");
-            showChat();
         }
+        showChat();
     }
 
     private void showChat() {
         tabs.setSelection(0);
-        refreshAgents();
+        refreshSelectors();
         render();
         refreshControls();
         setFocus();
     }
 
     private void refreshHistory() {
-        if (history == null || history.isDisposed()) {
-            return;
-        }
-        String query = filter.getText().strip().toLowerCase(java.util.Locale.ROOT);
-        int selected = history.getSelectionIndex();
-        ChatHistory.Dialog selection = selected >= 0 && selected < visibleDialogs.size()
-            ? visibleDialogs.get(selected) : null;
-        visibleDialogs = dialogs.stream()
-            .filter(dialog -> (dialog.title() + " " + dialog.agentName())
-                .toLowerCase(java.util.Locale.ROOT).contains(query))
-            .sorted(Comparator.comparing(ChatHistory.Dialog::updated).reversed()).toList();
-        history.setItems(visibleDialogs.stream()
-            .map(dialog -> dialog.title() + "   ·   " + dialog.agentName()
-                + "   ·   " + (pending.containsKey(dialog) ? "В работе" : DATE.format(dialog.updated())))
-            .toArray(String[]::new));
-        int nextIndex = selection == null ? -1 : visibleDialogs.indexOf(selection);
-        if (nextIndex >= 0) {
-            history.select(nextIndex);
+        if (history != null && !history.isDisposed() && tabs.getSelectionIndex() == 1) {
+            history.showDialogs(dialogs, active, pending::containsKey);
         }
     }
 
@@ -320,15 +347,16 @@ public final class AiChatView extends ViewPart {
         title.setText(active.title().replace("&", "&&"));
         transcript.clear();
         for (ChatMessage message : active.messages()) {
-            appendMessage(active, message);
+            appendMessage(message);
         }
         transcript.finishUpdate();
     }
 
-    private void appendMessage(ChatHistory.Dialog dialog, ChatMessage message) {
+    private void appendMessage(ChatMessage message) {
         boolean user = ChatMessage.USER.equals(message.getRole());
-        String author = AgentCatalog.DEFAULT_ID.equals(dialog.agentId()) ? "Ассистент"
-            : "Ассистент · " + dialog.agentName();
+        String name = message.getAgentName();
+        String author = name.isBlank() || AgentCatalog.DEFAULT_AGENT.name().equals(name)
+            ? "Ассистент" : "Ассистент · " + name;
         transcript.add(user ? "Вы" : author, message.getContent(), user);
     }
 
@@ -342,6 +370,12 @@ public final class AiChatView extends ViewPart {
         }
         IEditorPart part = getSite().getPage().getActiveEditor();
         return new MetadataContext(part instanceof SQLEditor editor ? editor.getExecutionContext() : null, null);
+    }
+
+    private MetadataContext editorCatalog() {
+        IEditorPart part = getSite().getPage().getActiveEditor();
+        return new MetadataContext(part instanceof DBPContextProvider provider ? provider.getExecutionContext() : null,
+            null);
     }
 
     private void chooseConnection() {
@@ -416,10 +450,17 @@ public final class AiChatView extends ViewPart {
         if (context == null) {
             return;
         }
-        if (!mentions.isEmpty()) {
+        if (useMetadata && context.canReadCatalog() && (!mentions.isEmpty() || !activeCatalog().canReadCatalog())) {
             pinnedContext = context;
         }
-        String question = service.redactor().message(draft);
+        String question = service.redactor().message(draft, context.postgresSql(), context.mysqlSql()).strip();
+        if (question.isBlank()) {
+            if (code == null || code.isBlank()) {
+                setStatus("Введите вопрос или приложите SQL. Комментарии удаляются перед отправкой.");
+                return;
+            }
+            question = "Проанализируй приложенный SQL.";
+        }
         if (!mentions.isEmpty() && mentions.get(0).tag().equalsIgnoreCase(draft)) {
             question = (mentions.get(0).kind() == MetadataRequest.Kind.CATALOG
                 ? "Перечисли доступные объекты схемы " : "Покажи структуру и объясни назначение объекта ") + question;
@@ -438,20 +479,21 @@ public final class AiChatView extends ViewPart {
         boolean auto = "Автоподтверждение".equals(approval.getText())
             && service.getResolution().allowsAutoApproval();
         AgentCatalog.Agent agent = service.agents().find(active.agentId());
-        String scope = AuditLog.sha256(service.getPolicy().getEndpoint() + "\n"
-            + context.connectionId() + "\n" + useMetadata + "\n" + service.getResolution().sensitiveTerms());
-        if (!active.agentId().equals(agent.id()) || (!active.messages().isEmpty() && !active.scope().equals(scope))) {
-            active = draftFor(agent);
+        String scope = scopeFor(service, context);
+        if (active.messageCount() > 0 && !active.scope().equals(scope)) {
+            active = draftFor(agent, active.modelProfileId());
             render();
         }
-        ChatHistory.Dialog target = active.messages().isEmpty()
+        ChatHistory.Dialog target = active.messageCount() == 0
             ? new ChatHistory.Dialog(scope, agent.id(), service.redactor().name(agent.name())) : active;
+        target.setModelProfileId(active.modelProfileId());
         active = target;
         SqlRedactor redactor = service.redactor();
         String previousMetadata = target.metadata();
-        List<ChatMessage> recent = target.recent(Math.max(2, service.getSettings().getChatMaxTurns()))
-            .stream().map(message -> new ChatMessage(message.getRole(),
-                redactor.message(message.getContent()))).toList();
+        List<ChatMessage> recent = target.contextMessages(service.getSettings().getChatMaxTurns());
+        String summary = target.summary();
+        String profile = target.modelProfileId();
+        String author = service.redactor().name(agent.name());
         Display display = getSite().getShell().getDisplay();
         String agentInstructions = service.agents().instructions(agent);
         Job task = new Job("SQL Assistant · " + target.agentName()) {
@@ -499,13 +541,13 @@ public final class AiChatView extends ViewPart {
                     }
                 };
                 try {
-                    String answer = new ChatWorkflow(service.getClient(), service.getResolution(), context,
-                        useMetadata, auto, interaction, new DefaultProgressMonitor(monitor))
-                        .run(question, code, mentions, recent,
-                            previousMetadata, agentInstructions);
+                    String answer = new ChatWorkflow(service.clientFor(profile), service.getResolution(), context,
+                        useMetadata, auto, interaction, new DefaultProgressMonitor(monitor), service.contextTokens(profile))
+                        .run(question, code, mentions, recent, previousMetadata, agentInstructions, summary);
                     post(display, () -> {
                         if (answer != null && !monitor.isCanceled()) {
-                            record(target, ChatMessage.assistant(redactor.message(answer)));
+                            record(target, new ChatMessage(ChatMessage.ASSISTANT,
+                                redactor.message(answer, context.postgresSql(), context.mysqlSql()), author));
                         }
                         finish(target, answer == null ? "Запрос отменён." : null);
                         if (answer != null && !monitor.isCanceled() && onAnswer != null) {
@@ -519,6 +561,76 @@ public final class AiChatView extends ViewPart {
                 return Status.OK_STATUS;
             }
         };
+        if (!dialogs.contains(target)) {
+            dialogs.add(target);
+        }
+        schedule(target, task, "Подготовка запроса…");
+    }
+
+    private String scopeFor(AiService service, MetadataContext context) {
+        return AuditLog.sha256(service.getPolicy().getEndpoint() + "\n" + context.connectionId() + "\n"
+            + useCatalog(service) + "\n" + service.getResolution().sensitiveTerms());
+    }
+
+    private static List<ChatMessage> redactMessages(List<ChatMessage> messages, SqlRedactor redactor,
+                                                    boolean postgres, boolean mysql) {
+        return messages.stream().map(message -> new ChatMessage(message.getRole(),
+            redactor.message(message.getContent(), postgres, mysql)))
+            .filter(message -> !message.getContent().isBlank()).toList();
+    }
+
+    private void compactContext() {
+        ChatHistory.Dialog target = active;
+        AiService service = AiService.getInstance();
+        if (pending.containsKey(target) || !target.canCompact() || !service.getPolicy().isEnabled()) {
+            return;
+        }
+        MetadataContext context = useCatalog(service) ? catalogForRequest(false) : editorCatalog();
+        if (!target.scope().equals(scopeFor(service, context))) {
+            setStatus("Для сжатия вернитесь к подключению и настройкам метаданных этого диалога.");
+            return;
+        }
+        String profile = target.modelProfileId();
+        SqlRedactor redactor = service.redactor();
+        List<ChatMessage> source = target.unsummarizedMessages();
+        String summary = target.summary();
+        boolean postgres = context.postgresSql();
+        boolean mysql = context.mysqlSql();
+        int count = target.messageCount();
+        Display display = getSite().getShell().getDisplay();
+        Job task = new Job("SQL Assistant · Сжатие контекста") {
+            @Override
+            protected IStatus run(IProgressMonitor monitor) {
+                try {
+                    String result = ChatContext.compact(service.clientFor(profile), service.contextTokens(profile),
+                        redactor.name(context.connectionName()), redactor.message(summary, postgres, mysql),
+                        redactMessages(source, redactor, postgres, mysql), redactor, monitor::isCanceled);
+                    long before = ChatContext.tokens(source)
+                        + (summary.isBlank() ? 0 : ChatContext.tokens(ChatContext.summaryMessage(summary)));
+                    post(display, () -> {
+                        if (monitor.isCanceled()) {
+                            finish(target, "Сжатие отменено.");
+                        } else if (result == null || result.isBlank()
+                                || ChatContext.tokens(ChatContext.summaryMessage(result)) >= before) {
+                            finish(target, "Модель не сократила переписку. Контекст сохранён.");
+                        } else {
+                            target.setSummary(result, count);
+                            saveDialog(target);
+                            finish(target, storageProblem.isBlank() ? "Контекст сжат." : storageProblem);
+                        }
+                    });
+                } catch (Exception e) {
+                    post(display, () -> finish(target, monitor.isCanceled() ? "Сжатие отменено."
+                        : "Ошибка сжатия · " + redactor.text(e.getMessage())));
+                }
+                return Status.OK_STATUS;
+            }
+        };
+        schedule(target, task, "Модель сжимает переписку…");
+    }
+
+    private void schedule(ChatHistory.Dialog target, Job task, String message) {
+        Display display = getSite().getShell().getDisplay();
         task.addJobChangeListener(new JobChangeAdapter() {
             @Override
             public void done(IJobChangeEvent event) {
@@ -530,11 +642,8 @@ public final class AiChatView extends ViewPart {
             }
         });
         pending.put(target, task);
-        if (!dialogs.contains(target)) {
-            dialogs.add(target);
-        }
         refreshHistory();
-        updateActivity(target, "Подготовка запроса…");
+        updateActivity(target, message);
         refreshControls();
         task.schedule();
     }
@@ -544,18 +653,25 @@ public final class AiChatView extends ViewPart {
             dialogs.add(dialog);
         }
         dialog.add(message);
+        saveDialog(dialog);
+        if (active == dialog) {
+            title.setText(active.title().replace("&", "&&"));
+            appendMessage(message);
+            transcript.finishUpdate();
+        }
+        refreshHistory();
+    }
+
+    private void saveDialog(ChatHistory.Dialog dialog) {
+        if (dialog.messageCount() == 0) {
+            return;
+        }
         try {
             repository.save(dialog);
             storageProblem = "";
         } catch (IOException e) {
             storageProblem = "Историю не удалось сохранить";
         }
-        if (active == dialog) {
-            title.setText(active.title().replace("&", "&&"));
-            appendMessage(dialog, message);
-            transcript.finishUpdate();
-        }
-        refreshHistory();
     }
 
     private boolean ask(Display display, IProgressMonitor monitor, BooleanSupplier question) {
@@ -609,10 +725,13 @@ public final class AiChatView extends ViewPart {
     }
 
     private void refreshControls() {
-        if (send == null || send.isDisposed()) {
+        if (send == null || send.isDisposed() || active == null) {
             return;
         }
         AiService service = AiService.getInstance();
+        if (service != selectorService) {
+            refreshSelectors();
+        }
         boolean allowed = service.getPolicy().isEnabled();
         boolean hasMetadata = service.isSendSchema();
         boolean hasAuto = hasMetadata && service.getResolution().allowsAutoApproval();
@@ -625,27 +744,62 @@ public final class AiChatView extends ViewPart {
             approval.select(index < 0 ? 0 : index);
         }
         boolean busy = pending.containsKey(active);
+        agentSelector.setEnabled(!busy && !service.isSettingsLocked());
+        modelSelector.setEnabled(!busy && !availableModels.isEmpty());
+        compact.setEnabled(!busy && allowed && active.canCompact());
         approval.setEnabled(!busy && hasMetadata);
         settings.setEnabled(pending.isEmpty());
         addObject.setEnabled(!busy && useCatalog(service));
         selectSource.setEnabled(!busy && hasMetadata);
         send.setEnabled(!busy && allowed && !input.getText().isBlank());
         stop.setEnabled(busy);
-        viewContext.setEnabled(active != null && !active.metadata().isBlank());
-        setStatus(busy ? activity.getOrDefault(active, "Подготовка запроса…") : ready());
+        viewContext.setEnabled(!active.metadata().isBlank() || !active.summary().isBlank());
+        MetadataContext context = activeCatalog();
+        refreshContextUsage(service, useCatalog(service) ? context : editorCatalog());
+        setStatus(busy ? activity.getOrDefault(active, "Подготовка запроса…") : ready(service, context));
     }
 
-    private String ready() {
-        AiService service = AiService.getInstance();
+    private void refreshContextUsage(AiService service, MetadataContext context) {
+        int window = service.contextTokens(active.modelProfileId());
+        boolean useMetadata = useCatalog(service) && context.canReadCatalog();
+        boolean sameScope = active.messageCount() > 0 && active.scope().equals(scopeFor(service, context));
+        AgentCatalog catalog = service.agents();
+        String instructions = catalog.instructions(catalog.find(active.agentId()));
+        long used = ChatContext.tokens(ChatWorkflow.systemMessage(service.getPolicy().getSystemPrompt(),
+            instructions, useMetadata)) + ChatContext.tokens(ChatMessage.user(input.getText()));
+        String code = attachCode.getSelection() ? EditorContext.selectionText(getSite().getPage().getActiveEditor())
+            : null;
+        if (code != null) {
+            int limit = service.getPolicy().getMaxContextChars() / (useMetadata ? 2 : 1);
+            used += ChatContext.estimate(code.substring(0, Math.min(code.length(), limit))) + 10;
+        } else if (sameScope && useMetadata && !active.metadata().isBlank()) {
+            used += ChatContext.estimate(active.metadata()) + 14;
+        }
+        if (sameScope) {
+            used += ChatContext.tokens(active.contextMessages(service.getSettings().getChatMaxTurns()));
+            if (!active.summary().isBlank()) {
+                used += ChatContext.tokens(ChatContext.summaryMessage(active.summary()));
+            }
+        }
+        contextUsage.setText(String.format(Locale.ROOT, "≈ %.1f / %.1f тыс.", used / 1_000.0, window / 1_000.0));
+        String tooltip = "Оценка токенов перед отбором истории. Резерв ответа: "
+            + ChatContext.answerTokens(window) + " токенов.";
+        contextUsage.setToolTipText(tooltip);
+        contextBar.setToolTipText(tooltip);
+        contextBar.setMaximum(window);
+        contextBar.setSelection((int) Math.min(used, window));
+    }
+
+    private String ready(AiService service, MetadataContext context) {
         var policy = service.getPolicy();
         if (!policy.isEnabled()) {
             return "Настройте подключение к модели";
         }
-        MetadataContext context = activeCatalog();
         String source = !useCatalog(service) ? "Метаданные отключены"
             : context.canReadCatalog() ? service.redactor().name(context.connectionName())
             : "Выберите подключение для каталога";
-        return policy.getModel() + " · " + source + " · Маскирование включено";
+        ModelProfile model = service.model(active.modelProfileId());
+        return (model == null ? policy.getModel() : model.model()) + " · " + source + " · Маскирование включено";
     }
 
     private void setStatus(String message) {
@@ -655,7 +809,10 @@ public final class AiChatView extends ViewPart {
     }
 
     private void showContext() {
-        ContextPreviewDialog.inspect(getSite().getShell(), "Контекст базы", active.metadata()).open();
+        String summary = active.summary().isBlank() ? "" : "### Сводка переписки\n" + active.summary();
+        String metadata = active.metadata().isBlank() ? "" : "### Метаданные\n" + active.metadata();
+        ContextPreviewDialog.inspect(getSite().getShell(), "Контекст диалога",
+            (summary + "\n\n" + metadata).strip()).open();
     }
 
     private void showMaskedSql() {
@@ -676,7 +833,6 @@ public final class AiChatView extends ViewPart {
     private void openPreferences() {
         AiPreferencePage.openFromChat(getSite().getShell());
         AiService.reload();
-        refreshAgents();
         refreshControls();
     }
 
@@ -697,7 +853,10 @@ public final class AiChatView extends ViewPart {
     @Override
     public void setFocus() {
         if (input != null && !input.isDisposed() && tabs.getSelectionIndex() == 0) {
+            refreshControls();
             input.setFocus();
+        } else if (history != null && !history.isDisposed() && tabs.getSelectionIndex() == 1) {
+            history.focusSearch();
         }
     }
 

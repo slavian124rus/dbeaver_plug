@@ -12,6 +12,12 @@ import com.dbtools.dbeaver.ai.sql.SqlRedactor;
 
 /** Один ход чата, включая ограниченное число запросов к каталогу. */
 public final class ChatWorkflow {
+    private static final String FINAL_INSTRUCTION = """
+        Ответь на вопрос с учётом предоставленного контекста. Если чего-то не хватает,
+        скажи об этом. Не запрашивай дополнительные метаданные. Не восстанавливай скрытые
+        значения *****. У плагина нет доступа к строкам данных и выполнению SQL.
+        """;
+
     public interface Interaction {
         boolean approve(List<MetadataRequest> requests);
         boolean preview(String payload);
@@ -26,6 +32,9 @@ public final class ChatWorkflow {
     private final boolean metadataEnabled;
     private final boolean automatic;
     private final boolean resolutionAllowsProfiles;
+    private final int contextTokens;
+    private final boolean postgres;
+    private final boolean mysql;
     private final Interaction ui;
     private final DBRProgressMonitor monitor;
     private final Set<MetadataRequest> attempted = new LinkedHashSet<>();
@@ -33,12 +42,21 @@ public final class ChatWorkflow {
 
     public ChatWorkflow(AiClient client, PolicyResolver.Resolution resolution, MetadataContext context,
                         boolean useMetadata, boolean automatic, Interaction ui, DBRProgressMonitor monitor) {
+        this(client, resolution, context, useMetadata, automatic, ui, monitor, resolution.contextTokens());
+    }
+
+    public ChatWorkflow(AiClient client, PolicyResolver.Resolution resolution, MetadataContext context,
+                        boolean useMetadata, boolean automatic, Interaction ui, DBRProgressMonitor monitor,
+                        int contextTokens) {
         this.client = client;
         this.context = context;
-        this.redactor = new SqlRedactor(resolution.sensitiveTerms());
+        this.redactor = new SqlRedactor(resolution.sensitiveTerms(), resolution.removesSqlComments());
         this.metadataEnabled = useMetadata && resolution.isSendSchema() && context.canReadCatalog();
         this.automatic = automatic && resolution.allowsAutoApproval();
         this.resolutionAllowsProfiles = !resolution.isLocked();
+        this.contextTokens = contextTokens;
+        this.postgres = context.postgresSql();
+        this.mysql = context.mysqlSql();
         this.ui = ui;
         this.monitor = monitor;
     }
@@ -50,19 +68,25 @@ public final class ChatWorkflow {
 
     public String run(String question, String maskedCode, List<MetadataRequest> initial,
                       List<ChatMessage> history, String previousMetadata, String agentInstructions) throws AiException {
+        return run(question, maskedCode, initial, history, previousMetadata, agentInstructions, "");
+    }
+
+    public String run(String question, String maskedCode, List<MetadataRequest> initial,
+                      List<ChatMessage> history, String previousMetadata, String agentInstructions, String summary)
+            throws AiException {
         int limit = client.getPolicy().getMaxContextChars();
-        String agent = resolutionAllowsProfiles ? redactor.message(agentInstructions) : "";
+        String agent = resolutionAllowsProfiles ? redactor.message(agentInstructions, postgres, mysql) : "";
         if (!metadataEnabled && !initial.isEmpty()) {
             ui.started();
             return context.canReadCatalog() ? "Для запроса объекта включите метаданные."
                 : "Выберите подключённую базу в поле «Подключение» и повторите запрос.";
         }
-        String code = clip(maskedCode, metadataEnabled ? limit / 2 : limit);
+        String code = clip(redactor.withoutSqlComments(maskedCode, postgres, mysql), metadataEnabled ? limit / 2 : limit);
         metadataBudget = limit - code.length();
         StringBuilder metadata = new StringBuilder();
         if (metadataEnabled) {
             if (initial.isEmpty() && code.isBlank() && !previousMetadata.isBlank()) {
-                String previous = clip(previousMetadata, metadataBudget);
+                String previous = clip(redactor.withoutSqlComments(previousMetadata, postgres, mysql), metadataBudget);
                 metadata.append(previous);
                 metadataBudget -= previous.length();
             }
@@ -83,37 +107,30 @@ public final class ChatWorkflow {
         if (monitor.isCanceled()) {
             return null;
         }
+        question = redactor.message(question, postgres, mysql);
+        summary = redactor.message(summary, postgres, mysql);
+        history = history.stream().map(message -> new ChatMessage(message.getRole(),
+            redactor.message(message.getContent(), postgres, mysql))).filter(message -> !message.getContent().isBlank()).toList();
         String user = compose(question, code, metadata.toString());
         if ((!code.isBlank() || (!automatic && !metadata.isEmpty())) && !ui.preview(preview(user, agent))) {
             return null;
         }
         ui.context(metadata.toString());
-        ui.started();
         String note = !initial.isEmpty() && metadata.isEmpty()
             ? "Контекст указанных объектов недоступен или не подтверждён." : "";
-        String finalInstruction = """
-            Ответь на вопрос с учётом предоставленного контекста. Если чего-то не хватает,
-            скажи об этом. Не запрашивай дополнительные метаданные. Не восстанавливай скрытые
-            значения *****. У плагина нет доступа к строкам данных и выполнению SQL.
-            """;
         for (int round = 0; !monitor.isCanceled(); round++) {
             boolean canRequest = metadataEnabled && round < MetadataRequest.MAX_MODEL_ROUNDS
                 && attempted.size() < MetadataRequest.MAX_OBJECTS && metadataBudget > 64;
-            List<ChatMessage> messages = new ArrayList<>();
-            String configured = client.getPolicy().getSystemPrompt();
-            String system = configured == null || configured.isBlank()
-                ? "Ты помощник по SQL. Отвечай на языке пользователя." : redactor.text(configured);
-            if (!agent.isBlank()) {
-                system += "\n\n" + agent;
+            ChatMessage systemMessage = systemMessage(redactor.message(client.getPolicy().getSystemPrompt(), postgres, mysql),
+                agent, canRequest);
+            List<ChatMessage> messages = ChatContext.fit(client, contextTokens, systemMessage, summary, history,
+                ChatMessage.user(user + (note.isBlank() ? "" : "\n\n" + note)));
+            if (round == 0) {
+                ui.started();
             }
-            messages.add(ChatMessage.system(system + "\n\n"
-                + (canRequest ? MetadataRequest.MODEL_INSTRUCTION : finalInstruction)
-                + "\nНе восстанавливай скрытые значения *****. Строки данных и выполнение SQL недоступны."));
-            messages.addAll(history);
-            messages.add(ChatMessage.user(user + (note.isBlank() ? "" : "\n\n" + note)));
-            trimHistory(messages);
             ui.status("Ожидание ответа модели…");
-            String answer = client.chat(redactor.name(context.connectionName()), messages);
+            String answer = client.chat(redactor.name(context.connectionName()), messages,
+                ChatContext.answerTokens(contextTokens));
             if (monitor.isCanceled()) {
                 return null;
             }
@@ -138,22 +155,16 @@ public final class ChatWorkflow {
         return null;
     }
 
-    private void trimHistory(List<ChatMessage> messages) {
-        long estimated = 256;
-        for (ChatMessage message : messages) {
-            estimated += jsonBytes(message);
+    public static ChatMessage systemMessage(String configured, String agent, boolean canRequest) {
+        String system = configured == null || configured.isBlank()
+            ? "Ты помощник по SQL. Отвечай на языке пользователя." : configured;
+        if (!agent.isBlank()) {
+            system += "\n\n" + agent;
         }
-        while (estimated > client.getPolicy().getMaxPayloadBytes() && messages.size() > 2) {
-            estimated -= jsonBytes(messages.remove(1));
-            if (messages.size() > 2 && ChatMessage.ASSISTANT.equals(messages.get(1).getRole())) {
-                estimated -= jsonBytes(messages.remove(1));
-            }
-        }
-    }
-
-    private static int jsonBytes(ChatMessage message) {
-        return 40 + com.dbtools.dbeaver.ai.json.MiniJson.quote(message.getContent())
-            .getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+        return ChatMessage.system(system + "\n\n"
+            + (canRequest ? MetadataRequest.MODEL_INSTRUCTION : FINAL_INSTRUCTION)
+            + "\nНе восстанавливай скрытые значения *****. Строки данных и выполнение SQL недоступны."
+            + "\nСводка предыдущей переписки служит справочным контекстом.");
     }
 
     private MetadataContext.Batch lookup(List<MetadataRequest> requests) {

@@ -17,6 +17,7 @@ public final class ChatMarkdown {
     private static final Pattern BULLET = Pattern.compile("^(\\s*)[-+*]\\s+(.+)$");
     private static final Pattern ORDERED = Pattern.compile("^(\\s*)(\\d+)[.)]\\s+(.+)$");
     private static final Pattern DIVIDER = Pattern.compile("^ {0,3}(?:-{3,}|_{3,}|\\*{3})\\s*$");
+    private static final Pattern TABLE_DIVIDER = Pattern.compile(":?-{3,}:?");
     private static final Pattern SQL = Pattern.compile(
         "(?i)\\b(SELECT|WITH|FROM|WHERE|JOIN|LEFT|RIGHT|INNER|OUTER|ON|AS|UNION|ALL|GROUP|BY|"
         + "ORDER|LIMIT|CREATE|ALTER|FUNCTION|PROCEDURE|STABLE|IMMUTABLE|VOLATILE|RETURNS|LANGUAGE|"
@@ -24,11 +25,26 @@ public final class ChatMarkdown {
 
     public record Span(int start, int length, int emphasis) {}
     public record Line(int start, int length, int heading, boolean code, boolean caption, boolean quote) {}
-    public record Document(String text, List<Span> spans, List<Line> lines) {}
+    public enum Alignment { LEFT, CENTER, RIGHT }
+    public record Table(int beforeLine, List<Alignment> alignments, List<List<String>> rows) {}
+    public record Document(String text, List<Span> spans, List<Line> lines, List<Table> tables) {
+        Document section(int from, int to) {
+            int start = lines.get(from).start();
+            Line last = lines.get(to - 1);
+            int end = last.start() + last.length();
+            return new Document(text.substring(start, end),
+                spans.stream().filter(span -> span.start() >= start && span.start() < end)
+                    .map(span -> new Span(span.start() - start, span.length(), span.emphasis())).toList(),
+                lines.subList(from, to).stream()
+                    .map(line -> new Line(line.start() - start, line.length(), line.heading(),
+                        line.code(), line.caption(), line.quote())).toList(), List.of());
+        }
+    }
 
     private final StringBuilder text = new StringBuilder();
     private final List<Span> spans = new ArrayList<>();
     private final List<Line> lines = new ArrayList<>();
+    private final List<Table> tables = new ArrayList<>();
 
     private ChatMarkdown() {}
 
@@ -36,7 +52,9 @@ public final class ChatMarkdown {
         ChatMarkdown document = new ChatMarkdown();
         String fence = "";
         boolean sql = false;
-        for (String line : markdown.stripTrailing().split("\\R", -1)) {
+        String[] input = markdown.stripTrailing().split("\\R", -1);
+        for (int i = 0; i < input.length; i++) {
+            String line = input[i];
             Matcher marker = FENCE.matcher(line);
             if (marker.matches() && uniform(marker.group(1))) {
                 String sequence = marker.group(1);
@@ -56,10 +74,112 @@ public final class ChatMarkdown {
             if (!fence.isEmpty()) {
                 document.line(line, 0, true, false, false, sql);
             } else {
-                document.markdownLine(line);
+                int next = document.readTable(input, i);
+                if (next == i) {
+                    document.markdownLine(line);
+                } else {
+                    i = next - 1;
+                }
             }
         }
-        return new Document(document.text.toString(), List.copyOf(document.spans), List.copyOf(document.lines));
+        return document.result();
+    }
+
+    static Document tableCell(String value) {
+        ChatMarkdown document = new ChatMarkdown();
+        document.line(value, 0, false, false, false, false);
+        return document.result();
+    }
+
+    private Document result() {
+        return new Document(text.toString(), List.copyOf(spans), List.copyOf(lines), List.copyOf(tables));
+    }
+
+    private int readTable(String[] input, int start) {
+        String first = input[start];
+        if (first.startsWith("    ") || first.startsWith("\t") || first.indexOf('|') < 0) {
+            return start;
+        }
+        List<String> header = cells(first);
+        int divider = nextNonblank(input, start + 1);
+        if (header.isEmpty() || divider >= input.length) {
+            return start;
+        }
+        List<String> separators = cells(input[divider]);
+        if (separators.size() != header.size()
+                || separators.stream().anyMatch(cell -> !TABLE_DIVIDER.matcher(cell).matches())) {
+            return start;
+        }
+        List<Alignment> alignments = separators.stream().map(cell -> cell.endsWith(":")
+            ? (cell.startsWith(":") ? Alignment.CENTER : Alignment.RIGHT) : Alignment.LEFT).toList();
+        List<List<String>> rows = new ArrayList<>();
+        rows.add(header);
+        int end = divider + 1;
+        while (end < input.length) {
+            int row = nextNonblank(input, end);
+            if (row == input.length) {
+                break;
+            }
+            List<String> values = cells(input[row]);
+            if (values.isEmpty() || (row > end && (values.size() != header.size()
+                    || isDividerAfter(input, row, header.size())))) {
+                break;
+            }
+            List<String> normalized = new ArrayList<>(header.size());
+            for (int col = 0; col < header.size(); col++) {
+                normalized.add(col < values.size() ? values.get(col) : "");
+            }
+            rows.add(List.copyOf(normalized));
+            end = row + 1;
+        }
+        tables.add(new Table(lines.size(), alignments, List.copyOf(rows)));
+        return end;
+    }
+
+    private static boolean isDividerAfter(String[] input, int row, int columns) {
+        int next = nextNonblank(input, row + 1);
+        List<String> candidate = next < input.length ? cells(input[next]) : List.of();
+        return candidate.size() == columns && candidate.stream().allMatch(s -> TABLE_DIVIDER.matcher(s).matches());
+    }
+
+    private static int nextNonblank(String[] input, int index) {
+        while (index < input.length && input[index].isBlank()) {
+            index++;
+        }
+        return index;
+    }
+
+    private static List<String> cells(String raw) {
+        String line = raw.strip();
+        if (line.startsWith("\\|") && line.indexOf('|', 2) >= 0) {
+            line = line.substring(1);
+        }
+        List<String> values = new ArrayList<>();
+        int start = 0;
+        boolean delimiter = false;
+        for (int i = 0; i < line.length();) {
+            char c = line.charAt(i);
+            if (c == '\\' && i + 1 < line.length()) {
+                i += 2;
+            } else if (c == 96) {
+                int width = run(line, i, line.length(), c);
+                int close = closing(line, i + width, line.length(), c, width);
+                i = close < 0 ? i + width : close + width;
+            } else {
+                if (c == '|') {
+                    delimiter = true;
+                    if (i > 0) {
+                        values.add(line.substring(start, i).strip());
+                    }
+                    start = i + 1;
+                }
+                i++;
+            }
+        }
+        if (delimiter && start < line.length()) {
+            values.add(line.substring(start).strip());
+        }
+        return List.copyOf(values);
     }
 
     private static boolean uniform(String sequence) {
@@ -110,7 +230,7 @@ public final class ChatMarkdown {
         int plain = start;
         for (int i = start; i < end && depth < 8;) {
             char c = value.charAt(i);
-            if (c == '\\' && i + 1 < end && "\\\u0060*_#{}[]()!+-.".indexOf(value.charAt(i + 1)) >= 0) {
+            if (c == '\\' && i + 1 < end && "\\\u0060*_#{}[]()!+-.|".indexOf(value.charAt(i + 1)) >= 0) {
                 append(value, plain, i, emphasis);
                 append(value, i + 1, i + 2, emphasis);
                 plain = i += 2;

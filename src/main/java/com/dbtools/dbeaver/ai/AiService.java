@@ -6,6 +6,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.List;
 import java.util.Properties;
 import java.util.function.Supplier;
 import com.dbtools.dbeaver.ai.audit.AuditLog;
@@ -15,6 +16,7 @@ import com.dbtools.dbeaver.ai.policy.AiPolicy;
 import com.dbtools.dbeaver.ai.policy.PolicyLoader;
 import com.dbtools.dbeaver.ai.prefs.AiSettings;
 import com.dbtools.dbeaver.ai.prefs.AgentCatalog;
+import com.dbtools.dbeaver.ai.prefs.ModelProfile;
 import com.dbtools.dbeaver.ai.prefs.PolicyResolver;
 import com.dbtools.dbeaver.ai.sql.SqlRedactor;
 
@@ -79,6 +81,24 @@ public final class AiService {
         return client;
     }
 
+    public List<ModelProfile> models() {
+        return isSettingsLocked() ? List.of() : settings.getModels();
+    }
+
+    public ModelProfile model(String id) {
+        return models().stream().filter(profile -> profile.id().equals(id)).findFirst().orElse(null);
+    }
+
+    public AiClient clientFor(String profileId) {
+        ModelProfile profile = model(profileId);
+        return profile == null ? client : client.withModel(profile.model());
+    }
+
+    public int contextTokens(String profileId) {
+        ModelProfile profile = model(profileId);
+        return profile == null ? resolution.contextTokens() : profile.contextTokens();
+    }
+
     public AiSettings getSettings() {
         return settings;
     }
@@ -97,7 +117,7 @@ public final class AiService {
     }
 
     public SqlRedactor redactor() {
-        return new SqlRedactor(resolution.sensitiveTerms());
+        return new SqlRedactor(resolution.sensitiveTerms(), resolution.removesSqlComments());
     }
 
     public AgentCatalog agents() {

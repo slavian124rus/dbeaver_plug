@@ -134,6 +134,11 @@ public final class AiPolicy {
         return model;
     }
 
+    public AiPolicy withModel(String value) {
+        return new AiPolicy(endpoint, value, allowedHosts, timeoutMs, maxPayloadBytes, maxContextChars,
+            maskLiterals, allowDataSamples, auditLogPath, systemPrompt, problem, allowInsecureLoopback);
+    }
+
     public Set<String> getAllowedHosts() {
         return allowedHosts;
     }

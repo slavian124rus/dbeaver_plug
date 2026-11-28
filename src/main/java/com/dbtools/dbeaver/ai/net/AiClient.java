@@ -32,6 +32,10 @@ public final class AiClient {
         return policy;
     }
 
+    public AiClient withModel(String model) {
+        return new AiClient(policy.withModel(model), transport, audit, tokenSupplier);
+    }
+
     public String complete(String connectionName, String userContent) throws AiException {
         return complete(connectionName, policy.getSystemPrompt(), userContent);
     }
@@ -49,13 +53,18 @@ public final class AiClient {
     /** Многоходовой запрос: история диалога целиком. */
     public String chat(String connectionName, java.util.List<ChatMessage> messages)
             throws AiException {
+        return chat(connectionName, messages, 0);
+    }
+
+    String chat(String connectionName, java.util.List<ChatMessage> messages, int maxOutputTokens)
+            throws AiException {
         if (!policy.isEnabled()) {
             throw new AiException("AI отключён: " + policy.getProblem());
         }
         if (messages == null || messages.isEmpty()) {
             throw new AiException("Пустой запрос");
         }
-        String body = buildBody(messages);
+        String body = buildBody(messages, maxOutputTokens);
         int size = body.getBytes(StandardCharsets.UTF_8).length;
         if (size > policy.getMaxPayloadBytes()) {
             throw new AiException("Запрос превышает лимит политики: " + size
@@ -83,9 +92,12 @@ public final class AiClient {
         }
     }
 
-    private String buildBody(java.util.List<ChatMessage> messages) {
+    private String buildBody(java.util.List<ChatMessage> messages, int maxOutputTokens) {
         StringBuilder sb = new StringBuilder(1024);
         sb.append("{\"model\":").append(MiniJson.quote(policy.getModel()));
+        if (maxOutputTokens > 0) {
+            sb.append(",\"max_tokens\":").append(maxOutputTokens);
+        }
         sb.append(",\"temperature\":0,\"stream\":false,\"messages\":[");
         boolean first = true;
         for (ChatMessage message : messages) {

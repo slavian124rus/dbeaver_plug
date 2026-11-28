@@ -27,6 +27,7 @@ import com.dbtools.dbeaver.ai.policy.Endpoints;
 import com.dbtools.dbeaver.ai.policy.PolicyLoader;
 import com.dbtools.dbeaver.ai.prefs.AiSettings;
 import com.dbtools.dbeaver.ai.prefs.AgentCatalog;
+import com.dbtools.dbeaver.ai.prefs.ModelProfile;
 import com.dbtools.dbeaver.ai.prefs.PolicyResolver;
 import com.dbtools.dbeaver.ai.sql.CodeFences;
 import com.dbtools.dbeaver.ai.sql.LineDiff;
@@ -407,6 +408,44 @@ public final class TestRunner {
                     "API key: HIDDEN_VALUE, host example.internal, Участок Север и CHOP-123")::contains));
         });
 
+        run("redact/remove-sql-comments", () -> {
+            SqlRedactor enabled = new SqlRedactor("", true);
+            SqlRedactor disabled = new SqlRedactor("", false);
+            String sql = "SELECT/*outside /*nested*/ private */id -- note\r\nFROM orders";
+            check("блочный комментарий не склеивает токены, перенос сохранён", "SELECT id \r\nFROM orders",
+                enabled.sql(sql));
+            check("галочка выключена, текст комментария маскируется", "SELECT 1 -- *****",
+                disabled.sql("SELECT 1 -- note"));
+            check("редактор выделил середину комментария", "",
+                enabled.selection(sql, sql.indexOf("note"), 4, true));
+            check("комментарий в MySQL без пробела",
+                "SELECT 1 \nSELECT 2", enabled.sql("SELECT 1 #developer_note\nSELECT 2", false, true));
+            check("оператор PostgreSQL и временная таблица не комментарии",
+                "SELECT 2 # 3 FROM #temp", enabled.sql("SELECT 2 # 3 FROM #temp", true, false));
+            check("кавычки идентификатора и литерала не запускают удаление комментариев",
+                "SELECT \"a--b\", '*****' ", enabled.sql("SELECT \"a--b\", '/* text */' -- private", true));
+            String routine = """
+                -- leading review
+                CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$
+                BEGIN
+                    /* private\r
+                    details */
+                    RETURN 1;
+                END;
+                $$;
+                """;
+            String result = enabled.message(routine, true, false);
+            checkTrue("в теле функции удалены комментарии, оператор RETURN сохранён",
+                result.contains("RETURN 1") && !result.contains("details") && !result.contains("leading review")
+                    && !result.contains("/*") && !result.contains("--"));
+            String prompt = "Here's the fragment:\nWhere x = 2 -- note\n~~~~mysql\n#developer_note\nSELECT 1\n~~~~~\n"
+                + "```sql\nSELECT 2 /* safe-to-drop */\n```";
+            String formatted = enabled.message(prompt);
+            checkTrue("комментарии удалены из сырого фрагмента и ограждений Markdown",
+                formatted.contains("Where x = 2") && formatted.contains("SELECT 1") && formatted.contains("SELECT 2")
+                    && !formatted.contains("note") && !formatted.contains("safe-to-drop"));
+        });
+
         run("metadata/typed-requests", () -> {
             check("имя функции распознаётся без @", List.of(
                 new MetadataRequest(MetadataRequest.Kind.ROUTINE, "public.tax_form_details_report")),
@@ -449,6 +488,25 @@ public final class TestRunner {
             check("имя агента остаётся в истории", "Оптимизатор", again.agentName());
         });
 
+        run("chat/retains-transcript-and-selections-after-compaction", () -> {
+            ChatHistory store = new ChatHistory(Files.createTempDirectory("ai-compaction"));
+            var dialog = new ChatHistory.Dialog("scope", "code", "Code");
+            dialog.add(ChatMessage.user("Первый вопрос"));
+            dialog.add(new ChatMessage(ChatMessage.ASSISTANT, "Первый ответ", "Code"));
+            dialog.setSummary("Сводка первого хода", dialog.messageCount());
+            dialog.setAgent("debug", "Debug");
+            dialog.setModelProfileId("another-model");
+            dialog.add(ChatMessage.user("Следующий вопрос"));
+            store.save(dialog);
+            var reopened = store.load().get(0);
+            check("сводка сохраняется", "Сводка первого хода", reopened.summary());
+            check("в контексте только несжатые сообщения", 1, reopened.contextMessages(0).size());
+            check("все сообщения остаются в ленте", 3, reopened.messageCount());
+            check("имя автора прошлого ответа сохраняется", "Code", reopened.messages().get(1).getAgentName());
+            check("выбранный режим", "debug", reopened.agentId());
+            check("выбранная модель", "another-model", reopened.modelProfileId());
+        });
+
         run("chat/markdown-formatting", () -> {
             String input = """
                 ## Что сделать
@@ -471,6 +529,35 @@ public final class TestRunner {
             checkTrue("маска в прозе сохранена", rendered.text().contains("Скрыто *****."));
             checkTrue("сырой HTML остаётся текстом", ChatMarkdown.parse("<script>alert(1)</script>")
                 .text().equals("<script>alert(1)</script>"));
+        });
+
+        run("chat/markdown-tables", () -> {
+            String markdown = """
+                ## Перед таблицей
+
+                Аспект | Комментарий |
+
+                \\|---|---:|
+
+                \\| Стоимость | **O(N log N)** при каждом вызове |
+
+                \\| Стабильность | `a | b` и a \\| b |
+
+                После таблицы.
+                """;
+            var document = ChatMarkdown.parse(markdown);
+            check("таблица с пустыми строками и экранированным началом", 1, document.tables().size());
+            var table = document.tables().get(0);
+            check("положение между текстовыми блоками", 2, table.beforeLine());
+            check("столбцы и исходное форматирование ячеек", List.of(
+                List.of("Аспект", "Комментарий"),
+                List.of("Стоимость", "**O(N log N)** при каждом вызове"),
+                List.of("Стабильность", "`a | b` и a \\| b")), table.rows());
+            check("выравнивание через разделитель", List.of(ChatMarkdown.Alignment.LEFT,
+                ChatMarkdown.Alignment.RIGHT), table.alignments());
+            checkTrue("текст после таблицы сохранён", document.text().endsWith("После таблицы."));
+            check("таблица внутри блока кода остаётся текстом", 0,
+                ChatMarkdown.parse("```text\n| A | B |\n|---|---|\n| 1 | 2 |\n```").tables().size());
         });
 
         run("settings/agent-catalog", () -> {
@@ -529,8 +616,12 @@ public final class TestRunner {
             AiSettings s = new AiSettings();
             s.setEndpoint("https://ai.corp.local/v1/chat/completions");
             s.setModel("qwen2.5-coder");
+            s.setContextTokens(256_000);
+            var secondary = new ModelProfile("secondary", "Быстрая модель", "small", 32_000);
+            s.setModels(List.of(secondary));
             s.setTimeoutMs(45_000);
             s.setMaskLiterals(false);
+            s.setRemoveSqlComments(false);
             s.setSendSchema(false);
             s.setChatMaxTurns(8);
             s.setSensitiveTerms("Цех Север, Посылка 51");
@@ -540,11 +631,29 @@ public final class TestRunner {
             TestRunner.check("endpoint", "https://ai.corp.local/v1/chat/completions",
                 loaded.getEndpoint());
             TestRunner.check("model", "qwen2.5-coder", loaded.getModel());
+            check("окно основной модели", 256_000, loaded.getContextTokens());
+            check("профиль дополнительной модели", List.of(secondary), loaded.getModels());
             TestRunner.check("timeout", 45_000, loaded.getTimeoutMs());
             TestRunner.check("maskLiterals", Boolean.FALSE, loaded.isMaskLiterals());
+            check("настройка удаления сохраняется", false, loaded.isRemoveSqlComments());
             TestRunner.check("sendSchema", Boolean.FALSE, loaded.isSendSchema());
             TestRunner.check("chatMaxTurns", 8, loaded.getChatMaxTurns());
             TestRunner.check("правила маскирования", "Цех Север, Посылка 51", loaded.getSensitiveTerms());
+        });
+
+        run("settings/agent-presets-migrate-once", () -> {
+            Path path = Files.createTempFile("ai-legacy-settings", ".properties");
+            Files.writeString(path, "agents={\"agents\":[],\"skills\":[]}\nchatMaxTurns=12\n");
+            AiSettings settings = AiSettings.load(path);
+            check("пять режимов добавлены в старые настройки",
+                List.of("Architect", "Code", "Ask", "Debug", "Orchestrator"),
+                settings.getAgents().agents().stream().map(AgentCatalog.Agent::name).toList());
+            check("каждый режим имеет подробные инструкции", 5L, settings.getAgents().agents().stream()
+                .filter(agent -> agent.duty().length() > 500).map(AgentCatalog.Agent::duty).distinct().count());
+            check("сохранённый лимит истории учтён", 12, settings.getChatMaxTurns());
+            settings.setAgents(AgentCatalog.EMPTY);
+            settings.save(path);
+            check("удалённые встроенные агенты не возвращаются", List.of(), AiSettings.load(path).getAgents().agents());
         });
 
         run("resolver/settings-win", () -> {
@@ -568,6 +677,7 @@ public final class TestRunner {
             AiSettings s = new AiSettings();
             s.setEndpoint("https://evil.example.com/v1/chat/completions");
             s.setModel("user-model");
+            s.setRemoveSqlComments(false);
             Properties file = new Properties();
             file.setProperty("ai.lock.settings", "true");
             file.setProperty("ai.endpoint", "https://admin.corp.local/v1/chat/completions");
@@ -577,6 +687,10 @@ public final class TestRunner {
                 "https://admin.corp.local/v1/chat/completions", r.policy().getEndpoint());
             TestRunner.check("модель админа", "admin-model", r.policy().getModel());
             TestRunner.checkTrue("заблокировано", r.isLocked());
+            check("заблокированная настройка по умолчанию удаляет комментарии", true, r.removesSqlComments());
+            file.setProperty("ai.remove.sql.comments", "false");
+            check("политика может оставить замаскированные комментарии", false,
+                PolicyResolver.resolve(s, file, null).removesSqlComments());
         });
 
         run("resolver/empty-disabled", () -> {

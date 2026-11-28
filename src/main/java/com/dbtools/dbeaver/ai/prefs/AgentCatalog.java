@@ -61,6 +61,10 @@ public record AgentCatalog(List<Agent> agents, List<Skill> skills) {
         return agents.stream().filter(agent -> agent.id().equals(id)).findFirst().orElse(DEFAULT_AGENT);
     }
 
+    public Agent initialAgent() {
+        return find(BuiltInAgents.CODE_ID);
+    }
+
     public String instructions(Agent agent) {
         if (DEFAULT_ID.equals(agent.id())) {
             return "";

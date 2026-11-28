@@ -8,6 +8,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.List;
 import java.util.Properties;
 
 /**
@@ -19,18 +20,24 @@ public final class AiSettings {
 
     public static final String SYSTEM_PROPERTY = "dbeaver.ai.settings";
     public static final String FILE_NAME = "settings.properties";
+    public static final int MIN_CONTEXT_TOKENS = 2_048;
+    public static final int DEFAULT_CONTEXT_TOKENS = 128_000;
+    public static final int MAX_CONTEXT_TOKENS = 256_000;
 
     private String endpoint = "";
     private String model = "";
+    private int contextTokens = DEFAULT_CONTEXT_TOKENS;
+    private List<ModelProfile> models = List.of();
     private int timeoutMs = 120_000;
     private boolean maskLiterals = true;
+    private boolean removeSqlComments = true;
     private boolean sendSchema = true;
     private boolean allowInsecureLoopback;
     private String systemPrompt = "";
     private String updateFeed = "";
-    private int chatMaxTurns = 12;
+    private int chatMaxTurns;
     private String sensitiveTerms = "";
-    private AgentCatalog agents = AgentCatalog.EMPTY;
+    private AgentCatalog agents = BuiltInAgents.CATALOG;
 
     public static Path defaultPath() {
         String explicit = System.getProperty(SYSTEM_PROPERTY);
@@ -62,8 +69,11 @@ public final class AiSettings {
         }
         settings.endpoint = text(props, "endpoint", settings.endpoint);
         settings.model = text(props, "model", settings.model);
+        settings.setContextTokens(number(props, "contextTokens", DEFAULT_CONTEXT_TOKENS));
+        settings.models = ModelProfile.decode(props.getProperty("models"));
         settings.timeoutMs = number(props, "timeoutMs", settings.timeoutMs);
         settings.maskLiterals = flag(props, "maskLiterals", settings.maskLiterals);
+        settings.removeSqlComments = flag(props, "removeSqlComments", settings.removeSqlComments);
         settings.sendSchema = flag(props, "sendSchema", settings.sendSchema);
         settings.allowInsecureLoopback =
             flag(props, "allowInsecureLoopback", settings.allowInsecureLoopback);
@@ -71,7 +81,15 @@ public final class AiSettings {
         settings.updateFeed = text(props, "updateFeed", settings.updateFeed);
         settings.chatMaxTurns = number(props, "chatMaxTurns", settings.chatMaxTurns);
         settings.sensitiveTerms = text(props, "sensitiveTerms", settings.sensitiveTerms);
-        settings.agents = AgentCatalog.decode(props.getProperty("agents"));
+        if (props.containsKey("agents")) {
+            AgentCatalog saved = AgentCatalog.decode(props.getProperty("agents"));
+            if (!flag(props, "agentPresetsConfigured", false)) {
+                var merged = new java.util.ArrayList<>(saved.agents());
+                merged.addAll(BuiltInAgents.CATALOG.agents());
+                saved = new AgentCatalog(merged, saved.skills());
+            }
+            settings.agents = saved;
+        }
         return settings;
     }
 
@@ -84,8 +102,11 @@ public final class AiSettings {
         Properties props = new Properties();
         props.setProperty("endpoint", nullSafe(endpoint));
         props.setProperty("model", nullSafe(model));
+        props.setProperty("contextTokens", Integer.toString(contextTokens));
+        props.setProperty("models", ModelProfile.encode(models));
         props.setProperty("timeoutMs", Integer.toString(timeoutMs));
         props.setProperty("maskLiterals", Boolean.toString(maskLiterals));
+        props.setProperty("removeSqlComments", Boolean.toString(removeSqlComments));
         props.setProperty("sendSchema", Boolean.toString(sendSchema));
         props.setProperty("allowInsecureLoopback", Boolean.toString(allowInsecureLoopback));
         props.setProperty("systemPrompt", nullSafe(systemPrompt));
@@ -93,6 +114,7 @@ public final class AiSettings {
         props.setProperty("chatMaxTurns", Integer.toString(chatMaxTurns));
         props.setProperty("sensitiveTerms", sensitiveTerms);
         props.setProperty("agents", agents.encode());
+        props.setProperty("agentPresetsConfigured", "true");
 
         Path parent = path.getParent();
         if (parent != null) {
@@ -147,6 +169,26 @@ public final class AiSettings {
         this.model = nullSafe(model).trim();
     }
 
+    public int getContextTokens() {
+        return contextTokens;
+    }
+
+    public void setContextTokens(int value) {
+        contextTokens = normalizeContextTokens(value);
+    }
+
+    static int normalizeContextTokens(int value) {
+        return Math.max(MIN_CONTEXT_TOKENS, Math.min(MAX_CONTEXT_TOKENS, value));
+    }
+
+    public List<ModelProfile> getModels() {
+        return models;
+    }
+
+    public void setModels(List<ModelProfile> value) {
+        models = List.copyOf(value);
+    }
+
     public int getTimeoutMs() {
         return timeoutMs;
     }
@@ -161,6 +203,14 @@ public final class AiSettings {
 
     public void setMaskLiterals(boolean maskLiterals) {
         this.maskLiterals = maskLiterals;
+    }
+
+    public boolean isRemoveSqlComments() {
+        return removeSqlComments;
+    }
+
+    public void setRemoveSqlComments(boolean value) {
+        removeSqlComments = value;
     }
 
     public boolean isSendSchema() {

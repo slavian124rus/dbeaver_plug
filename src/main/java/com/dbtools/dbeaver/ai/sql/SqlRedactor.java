@@ -43,12 +43,21 @@ public final class SqlRedactor {
     private static final Pattern USER_QUOTES = Pattern.compile(
         "'(?:[^'\\r\\n]|'')*'|«[^»\\r\\n]*»|\"[^\"\\r\\n]*\"");
     private static final Pattern MARKDOWN_CODE = Pattern.compile(
-        "(?m)^[ \\t]*\\x60{3}[^\\r\\n]*\\R([\\s\\S]*?)(?:^[ \\t]*\\x60{3}[^\\r\\n]*|\\z)");
+        "(?m)^[ \\t]*(\\x60{3,}|~{3,})[^\\r\\n]*\\R([\\s\\S]*?)"
+        + "(?:^[ \\t]*\\1(?:(?<=\\x60)\\x60+|(?<=~)~+)?[ \\t]*(?=\\R|\\z)|\\z)");
     private static final Pattern SQL_START = Pattern.compile(
         "(?is)^\\s*(?:SELECT|WITH|CREATE|ALTER|INSERT|UPDATE|DELETE|MERGE|EXEC(?:UTE)?|CALL|DECLARE)\\b");
     private final Pattern custom;
+    private final boolean removeSqlComments;
+
+    private enum ScanMode { MASK_SQL, SQL_COMMENTS, PROSE_COMMENTS }
 
     public SqlRedactor(String additionalTerms) {
+        this(additionalTerms, false);
+    }
+
+    public SqlRedactor(String additionalTerms, boolean removeSqlComments) {
+        this.removeSqlComments = removeSqlComments;
         List<String> terms = new ArrayList<>(List.of("knfmp", "chop"));
         if (additionalTerms != null) {
             for (String term : additionalTerms.split("[,\\r\\n]+")) {
@@ -72,7 +81,11 @@ public final class SqlRedactor {
     }
 
     public String sql(String sql, boolean postgresIdentifiers) {
-        return sql == null ? null : selection(sql, 0, sql.length(), postgresIdentifiers);
+        return sql(sql, postgresIdentifiers, false);
+    }
+
+    public String sql(String sql, boolean postgresIdentifiers, boolean mysql) {
+        return sql == null ? null : selection(sql, 0, sql.length(), postgresIdentifiers, mysql);
     }
 
     public String selection(String sql, int offset, int length) {
@@ -80,11 +93,15 @@ public final class SqlRedactor {
     }
 
     public String selection(String sql, int offset, int length, boolean postgresIdentifiers) {
+        return selection(sql, offset, length, postgresIdentifiers, false);
+    }
+
+    public String selection(String sql, int offset, int length, boolean postgresIdentifiers, boolean mysql) {
         if (sql == null || length <= 0 || offset < 0 || offset >= sql.length()) {
             return "";
         }
         List<Span> spans = new ArrayList<>();
-        scan(sql, 0, sql.length(), true, postgresIdentifiers, spans);
+        scan(sql, 0, sql.length(), true, postgresIdentifiers, mysql, ScanMode.MASK_SQL, spans);
         return render(sql, offset, Math.min(sql.length(), (int) Math.min(
             Integer.MAX_VALUE, (long) offset + length)), spans);
     }
@@ -100,21 +117,47 @@ public final class SqlRedactor {
     }
 
     public String message(String value) {
+        return message(value, false, false);
+    }
+
+    public String message(String value, boolean postgres, boolean mysql) {
         if (value == null || value.isBlank()) {
             return "";
         }
-        if (SQL_START.matcher(value).lookingAt()) {
-            return sql(value);
+        if (SQL_START.matcher(value).lookingAt()
+                || (removeSqlComments && SQL_START.matcher(withoutSqlComments(value, postgres, mysql)).lookingAt())) {
+            return sql(value, postgres, mysql);
         }
         Matcher code = MARKDOWN_CODE.matcher(value);
         StringBuilder result = new StringBuilder();
         int pos = 0;
         while (code.find()) {
-            result.append(text(value.substring(pos, code.start(1)))).append(sql(code.group(1)));
-            result.append(value, code.end(1), code.end());
+            String opening = value.substring(code.start(), code.start(2));
+            boolean fencedPostgres = postgres || opening.matches("(?is).*\\b(?:postgresql|postgres|plpgsql)\\b.*");
+            boolean fencedMysql = mysql || opening.matches("(?is).*\\b(?:mysql|mariadb)\\b.*");
+            result.append(plainMessage(value.substring(pos, code.start()), mysql));
+            result.append(text(opening)).append(sql(code.group(2), fencedPostgres, fencedMysql));
+            result.append(value, code.end(2), code.end());
             pos = code.end();
         }
-        return result.append(text(value.substring(pos))).toString();
+        return result.append(plainMessage(value.substring(pos), mysql)).toString();
+    }
+
+    public String withoutSqlComments(String sql, boolean postgres, boolean mysql) {
+        return removeComments(sql, postgres, mysql, ScanMode.SQL_COMMENTS);
+    }
+
+    private String plainMessage(String value, boolean mysql) {
+        return text(removeComments(value, false, mysql, ScanMode.PROSE_COMMENTS));
+    }
+
+    private String removeComments(String value, boolean postgres, boolean mysql, ScanMode mode) {
+        if (!removeSqlComments || value == null || value.isEmpty()) {
+            return value;
+        }
+        List<Span> spans = new ArrayList<>();
+        scan(value, 0, value.length(), true, postgres, mysql, mode, spans);
+        return render(value, 0, value.length(), spans);
     }
 
     /** Метаданные передаются как имена и типы, с той же фильтрацией секретов. */
@@ -128,28 +171,39 @@ public final class SqlRedactor {
     }
 
     private void scan(String sql, int start, int end, boolean allowBody,
-                      boolean postgresIdentifiers, List<Span> spans) {
+                      boolean postgresIdentifiers, boolean mysql, ScanMode mode, List<Span> spans) {
         int plain = start;
+        boolean mask = mode == ScanMode.MASK_SQL;
+        boolean prose = mode == ScanMode.PROSE_COMMENTS;
         for (int i = start; i < end;) {
             char c = sql.charAt(i);
             char next = i + 1 < end ? sql.charAt(i + 1) : '\0';
             int stop = i;
             String replacement = MASK;
-            if ((c == '-' && next == '-') || (c == '#' && Character.isWhitespace(next))) {
+            boolean comment = false;
+            boolean hashComment = c == '#' && !postgresIdentifiers
+                && (prose ? mysql && !isMarkdownHeading(sql, start, i) : mysql || Character.isWhitespace(next));
+            if ((c == '-' && next == '-') || hashComment) {
+                comment = true;
                 stop = i + 1;
                 while (stop < end && sql.charAt(stop) != '\n' && sql.charAt(stop) != '\r') {
                     stop++;
                 }
-                replacement = "-- " + MASK;
+                replacement = removeSqlComments ? "" : "-- " + MASK;
             } else if (c == '/' && next == '*') {
+                comment = true;
                 stop = blockEnd(sql, i + 2, end);
-                replacement = "/* " + MASK + " */";
+                replacement = removeSqlComments ? commentGap(sql, i, stop) : "/* " + MASK + " */";
             } else if (c == '\'' || (c == '"' && !postgresIdentifiers)) {
-                stop = quotedEnd(sql, i, end, c);
+                stop = quoteEnd(sql, start, i, end, c, prose);
                 replacement = stop == i + 2 && next == c ? "" + c + c : c + MASK + c;
             } else if (c == '[' || c == 96 || c == '"') {
                 char close = c == '[' ? ']' : c;
-                int closing = quotedEnd(sql, i, end, close);
+                int closing = quoteEnd(sql, start, i, end, close, prose);
+                if (!mask) {
+                    i = Math.max(i + 1, closing);
+                    continue;
+                }
                 addPlain(sql, plain, i, spans);
                 int insideEnd = Math.max(i + 1, closing - 1);
                 if (sql.charAt(closing - 1) != close
@@ -181,12 +235,14 @@ public final class SqlRedactor {
                     int finish = sql.indexOf(tag, dollar.end());
                     boolean closed = finish >= 0 && finish + tag.length() <= end;
                     if (closed && allowBody && isSqlBody(sql, start, i, dollar.end(), finish, tag)) {
-                        addPlain(sql, plain, i, spans);
-                        if (!name(tag).equals(tag)) {
-                            spans.add(new Span(i, dollar.end(), "$$"));
-                            spans.add(new Span(finish, finish + tag.length(), "$$"));
+                        if (mask) {
+                            addPlain(sql, plain, i, spans);
+                            if (!name(tag).equals(tag)) {
+                                spans.add(new Span(i, dollar.end(), "$$"));
+                                spans.add(new Span(finish, finish + tag.length(), "$$"));
+                            }
                         }
-                        scan(sql, dollar.end(), finish, false, postgresIdentifiers, spans);
+                        scan(sql, dollar.end(), finish, false, postgresIdentifiers, mysql, mode, spans);
                         plain = i = finish + tag.length();
                         continue;
                     }
@@ -195,14 +251,54 @@ public final class SqlRedactor {
                 }
             }
             if (stop > i) {
-                addPlain(sql, plain, i, spans);
-                spans.add(new Span(i, stop, replacement));
+                if (mask) {
+                    addPlain(sql, plain, i, spans);
+                }
+                if (mask || comment) {
+                    spans.add(new Span(i, stop, replacement));
+                }
                 plain = i = stop;
             } else {
                 i++;
             }
         }
-        addPlain(sql, plain, end, spans);
+        if (mask) {
+            addPlain(sql, plain, end, spans);
+        }
+    }
+
+    private static boolean isMarkdownHeading(String text, int start, int index) {
+        int end = index;
+        while (end < text.length() && text.charAt(end) == '#') {
+            end++;
+        }
+        if (end == text.length() || (text.charAt(end) != ' ' && text.charAt(end) != '\t')) {
+            return false;
+        }
+        for (int i = index - 1; i >= start && text.charAt(i) != '\n' && text.charAt(i) != '\r'; i--) {
+            if (text.charAt(i) != ' ' && text.charAt(i) != '\t') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static int quoteEnd(String text, int start, int index, int end, char quote, boolean prose) {
+        if (prose && quote == '\'' && index > start && Character.isLetterOrDigit(text.charAt(index - 1))) {
+            return index;
+        }
+        return quotedEnd(text, index, end, quote, prose);
+    }
+
+    private static String commentGap(String sql, int start, int end) {
+        StringBuilder lines = new StringBuilder();
+        for (int i = start; i < end; i++) {
+            char c = sql.charAt(i);
+            if (c == '\r' || c == '\n') {
+                lines.append(c);
+            }
+        }
+        return lines.length() == 0 ? " " : lines.toString();
     }
 
     private static boolean isSqlBody(String sql, int start, int opening, int bodyStart,
@@ -217,14 +313,17 @@ public final class SqlRedactor {
         return Character.isLetterOrDigit(c) || c == '_' || c == '$' || c == '#';
     }
 
-    private static int quotedEnd(String sql, int start, int end, char quote) {
+    private static int quotedEnd(String sql, int start, int end, char quote, boolean singleLine) {
         for (int i = start + 1; i < end; i++) {
             char c = sql.charAt(i);
+            if (singleLine && (c == '\r' || c == '\n')) {
+                return start;
+            }
             if (c == '\\' && quote != ']' && i + 1 < end) {
                 if (quote == sql.charAt(i + 1) && (start == 0
                         || (sql.charAt(start - 1) != 'E' && sql.charAt(start - 1) != 'e'))) {
                     // Диалект неизвестен: разные правила закрытия кавычки.
-                    return end;
+                    return singleLine ? start : end;
                 }
                 i++;
             } else if (c == quote) {
@@ -234,7 +333,7 @@ public final class SqlRedactor {
                 i++;
             }
         }
-        return end;
+        return singleLine ? start : end;
     }
 
     private static int blockEnd(String sql, int i, int end) {

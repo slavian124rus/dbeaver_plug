@@ -1,10 +1,14 @@
 package com.dbtools.dbeaver.ai.ui;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
 import org.eclipse.jface.dialogs.MessageDialog;
 import org.eclipse.jface.dialogs.Dialog;
 import org.eclipse.jface.dialogs.IDialogConstants;
 import org.eclipse.jface.dialogs.ProgressMonitorDialog;
 import org.eclipse.jface.preference.PreferencePage;
+import org.eclipse.jface.window.Window;
 import org.eclipse.swt.SWT;
 import org.eclipse.swt.layout.GridData;
 import org.eclipse.swt.layout.GridLayout;
@@ -20,6 +24,8 @@ import org.eclipse.ui.IWorkbenchPreferencePage;
 import com.dbtools.dbeaver.ai.AiService;
 import com.dbtools.dbeaver.ai.SecretStore;
 import com.dbtools.dbeaver.ai.prefs.AiSettings;
+import com.dbtools.dbeaver.ai.prefs.ModelProfile;
+import com.dbtools.dbeaver.ai.sql.SqlRedactor;
 
 /**
  * Window -> Preferences -> AI Assistant.
@@ -30,9 +36,13 @@ public class AiPreferencePage extends PreferencePage implements IWorkbenchPrefer
 
     private Text endpointField;
     private Text modelField;
+    private Spinner contextSpinner;
+    private final List<ModelProfile> models = new ArrayList<>();
+    private org.eclipse.swt.widgets.List modelList;
     private Spinner timeoutSpinner;
     private Spinner turnsSpinner;
     private Text sensitiveTermsField;
+    private Button removeSqlComments;
     private Button sendSchema;
     private Button insecureLoopback;
     private Text systemPromptField;
@@ -90,6 +100,7 @@ public class AiPreferencePage extends PreferencePage implements IWorkbenchPrefer
     @Override
     protected Control createContents(Composite parent) {
         AiService service = AiService.getInstance();
+        models.addAll(service.getSettings().getModels());
         profiles = new ProfileSettings(parent.getShell(), service.getSettings().getAgents(), service.isSettingsLocked());
         Composite root = new Composite(parent, SWT.NONE);
         GridLayout columns = new GridLayout(2, false);
@@ -98,7 +109,7 @@ public class AiPreferencePage extends PreferencePage implements IWorkbenchPrefer
         root.setLayout(columns);
 
         var navigation = new org.eclipse.swt.widgets.List(root, SWT.SINGLE | SWT.BORDER);
-        navigation.setItems("Подключение", "Агенты", "Навыки", "Метаданные", "Маскирование", "Обновления");
+        navigation.setItems("Подключение", "Модели", "Агенты", "Навыки", "Метаданные", "Маскирование", "Обновления");
         GridData rail = new GridData(SWT.FILL, SWT.FILL, false, true);
         rail.widthHint = 148;
         rail.heightHint = 440;
@@ -118,8 +129,10 @@ public class AiPreferencePage extends PreferencePage implements IWorkbenchPrefer
 
         Composite connection = section(stack, "Подключение к модели");
         createConnection(connection);
+        Composite modelPage = section(stack, "Дополнительные модели");
+        createModels(modelPage, service.isSettingsLocked());
         Composite agents = section(stack, "Агенты");
-        description(agents, "У каждого агента своя задача и набор навыков. Выберите агента в чате или начните с ним новый диалог.");
+        description(agents, "У каждого агента своя задача и набор навыков. Переключайте агента под полем ввода в чате.");
         profiles.createAgentPage(agents);
         Composite skills = section(stack, "Навыки");
         description(skills, "Навык — текст инструкции для модели. Создайте его здесь или импортируйте Markdown. "
@@ -133,7 +146,7 @@ public class AiPreferencePage extends PreferencePage implements IWorkbenchPrefer
         Composite updates = section(stack, "Обновления");
         createUpdates(updates);
 
-        Control[] pages = {connection, agents, skills, metadata, privacy, updates};
+        Control[] pages = {connection, modelPage, agents, skills, metadata, privacy, updates};
         Runnable resize = () -> {
             if (layout.topControl != null) {
                 viewport.setMinHeight(layout.topControl.computeSize(
@@ -192,7 +205,11 @@ public class AiPreferencePage extends PreferencePage implements IWorkbenchPrefer
         sourceLabel = description(page, "");
         endpointField = addText(page, "Базовый URL", 40);
         endpointField.setMessage("https://example.com/v1");
-        modelField = addText(page, "Модель", 35);
+        modelField = addText(page, "Основная модель", 35);
+        new Label(page, SWT.NONE).setText("Окно контекста, токенов");
+        contextSpinner = contextSpinner(page, AiSettings.DEFAULT_CONTEXT_TOKENS);
+        description(page, "Укажите размер окна основной модели. Часть окна резервируется для ответа. "
+            + "Лимит запроса в байтах задаётся политикой.");
 
         new Label(page, SWT.NONE).setText("Ключ API");
         Composite keyRow = new Composite(page, SWT.NONE);
@@ -229,6 +246,121 @@ public class AiPreferencePage extends PreferencePage implements IWorkbenchPrefer
         button(actions, "Удалить ключ", SWT.PUSH, this::clearApiKey);
     }
 
+    private void createModels(Composite page, boolean locked) {
+        description(page, "Дополнительные модели используют базовый URL и ключ из раздела «Подключение». "
+            + "Модель можно выбрать под полем ввода в чате.");
+        modelList = new org.eclipse.swt.widgets.List(page, SWT.BORDER | SWT.V_SCROLL);
+        GridData listData = span(SWT.FILL);
+        listData.heightHint = 160;
+        modelList.setLayoutData(listData);
+        Composite actions = new Composite(page, SWT.NONE);
+        actions.setLayoutData(span(SWT.TOP));
+        actions.setLayout(new GridLayout(3, false));
+        button(actions, "Добавить", SWT.PUSH, () -> editModel(-1)).setEnabled(!locked);
+        Button edit = button(actions, "Изменить", SWT.PUSH, () -> editModel(modelList.getSelectionIndex()));
+        Button remove = button(actions, "Удалить", SWT.PUSH, () -> {
+            int index = modelList.getSelectionIndex();
+            models.remove(index);
+            refreshModelList(Math.min(index, models.size() - 1));
+        });
+        modelList.addListener(SWT.Selection, e -> {
+            boolean selected = !locked && modelList.getSelectionIndex() >= 0;
+            edit.setEnabled(selected);
+            remove.setEnabled(selected);
+        });
+        modelList.addListener(SWT.DefaultSelection, e -> {
+            if (edit.isEnabled()) {
+                editModel(modelList.getSelectionIndex());
+            }
+        });
+        refreshModelList(-1);
+    }
+
+    private void refreshModelList(int selected) {
+        modelList.setItems(models.stream().map(model -> model.name() + " · " + model.model()
+            + " · " + model.contextTokens()).toArray(String[]::new));
+        if (selected >= 0) {
+            modelList.select(selected);
+        }
+        modelList.notifyListeners(SWT.Selection, new org.eclipse.swt.widgets.Event());
+    }
+
+    private void editModel(int index) {
+        ModelProfile initial = index < 0 ? null : models.get(index);
+        String id = initial == null ? UUID.randomUUID().toString() : initial.id();
+        var editor = new Dialog(getShell()) {
+            private Text name;
+            private Text model;
+            private Spinner context;
+            private Label error;
+            private ModelProfile result;
+
+            @Override
+            protected void configureShell(Shell shell) {
+                super.configureShell(shell);
+                shell.setText(initial == null ? "Новая модель" : "Настройки модели");
+            }
+
+            @Override
+            protected Control createDialogArea(Composite parent) {
+                Composite area = (Composite) super.createDialogArea(parent);
+                Composite fields = new Composite(area, SWT.NONE);
+                fields.setLayout(new GridLayout(2, false));
+                fields.setLayoutData(new GridData(SWT.FILL, SWT.FILL, true, true));
+                name = addText(fields, "Название профиля", 36);
+                name.setTextLimit(80);
+                model = addText(fields, "Идентификатор модели в API", 36);
+                model.setTextLimit(256);
+                new Label(fields, SWT.NONE).setText("Окно контекста, токенов");
+                context = contextSpinner(fields, initial == null ? contextSpinner.getSelection()
+                    : initial.contextTokens());
+                if (initial != null) {
+                    name.setText(initial.name());
+                    model.setText(initial.model());
+                }
+                error = new Label(fields, SWT.NONE);
+                error.setLayoutData(span(SWT.TOP));
+                return area;
+            }
+
+            @Override
+            protected void createButtonsForButtonBar(Composite parent) {
+                createButton(parent, IDialogConstants.OK_ID, "Сохранить", true);
+                createButton(parent, IDialogConstants.CANCEL_ID, "Отмена", false);
+            }
+
+            @Override
+            protected void okPressed() {
+                try {
+                    result = new ModelProfile(id, name.getText(), model.getText(), context.getSelection());
+                    super.okPressed();
+                } catch (IllegalArgumentException e) {
+                    error.setText(e.getMessage());
+                    error.requestLayout();
+                }
+            }
+        };
+        if (editor.open() == Window.OK) {
+            int selected = index < 0 ? models.size() : index;
+            if (index < 0) {
+                models.add(editor.result);
+            } else {
+                models.set(index, editor.result);
+            }
+            refreshModelList(selected);
+        }
+    }
+
+    private static Spinner contextSpinner(Composite page, int value) {
+        Spinner spinner = new Spinner(page, SWT.BORDER);
+        spinner.setMinimum(AiSettings.MIN_CONTEXT_TOKENS);
+        spinner.setMaximum(AiSettings.MAX_CONTEXT_TOKENS);
+        spinner.setIncrement(1_000);
+        spinner.setPageIncrement(16_000);
+        spinner.setSelection(value);
+        return spinner;
+    }
+
     private void createMetadata(Composite page) {
         sendSchema = addCheck(page, "Разрешить чтение структуры базы");
         description(page, "Доступны список объектов схемы, определения процедур и функций, колонки и ключи. "
@@ -236,12 +368,16 @@ public class AiPreferencePage extends PreferencePage implements IWorkbenchPrefer
             + "Плагин не читает строки таблиц и не выполняет SQL.");
         new Label(page, SWT.NONE).setText("Сообщений в контексте");
         turnsSpinner = new Spinner(page, SWT.BORDER);
-        turnsSpinner.setMinimum(2);
+        turnsSpinner.setMinimum(0);
         turnsSpinner.setMaximum(60);
-        description(page, "Локальная история хранит замаскированную переписку и последний контекст базы.");
+        description(page, "0 — число сообщений ограничено окном модели и лимитом запроса. "
+            + "Локальная история хранит замаскированную переписку и последний контекст базы.");
     }
 
     private void createPrivacy(Composite page) {
+        removeSqlComments = addCheck(page, "Удалять SQL-комментарии перед отправкой");
+        description(page, "Убирает комментарии -- и /* … */, а в MySQL и MariaDB также #. "
+            + "При выключенной галочке текст комментариев по-прежнему маскируется.");
         description(page, "Перед запросом плагин маскирует выделенный SQL, определения объектов, вопрос, "
             + "историю, инструкции агента и подключённые навыки. Для SQL сохраняется полезная структура запроса.");
         description(page, "В SQL скрываются непустые строковые литералы, комментарии и длинные числа. "
@@ -261,13 +397,13 @@ public class AiPreferencePage extends PreferencePage implements IWorkbenchPrefer
         GridData sample = span(SWT.TOP);
         sample.heightHint = 68;
         privacySample.setLayoutData(sample);
-        privacySample.setText("SELECT id FROM orders WHERE batch = 'chop_demo' AND batch_id = 123456;");
+        privacySample.setText("-- Пример комментария\nSELECT id FROM orders WHERE batch = 'chop_demo' AND batch_id = 123456;");
         button(page, "Проверить локально", SWT.PUSH, this::previewPrivacy).setLayoutData(span(SWT.TOP));
     }
 
     private void previewPrivacy() {
-        String terms = AiService.resolve(stagedSettings()).sensitiveTerms();
-        var redactor = new com.dbtools.dbeaver.ai.sql.SqlRedactor(terms);
+        var resolution = AiService.resolve(stagedSettings());
+        var redactor = new SqlRedactor(resolution.sensitiveTerms(), resolution.removesSqlComments());
         ContextPreviewDialog.inspect(getShell(), "Предпросмотр маскирования", redactor.sql(privacySample.getText())).open();
     }
 
@@ -311,10 +447,12 @@ public class AiPreferencePage extends PreferencePage implements IWorkbenchPrefer
 
         endpointField.setText(settings.getEndpoint());
         modelField.setText(settings.getModel());
+        contextSpinner.setSelection(service.getResolution().contextTokens());
         timeoutSpinner.setSelection(Math.max(1_000, settings.getTimeoutMs()));
-        turnsSpinner.setSelection(Math.max(2, settings.getChatMaxTurns()));
+        turnsSpinner.setSelection(settings.getChatMaxTurns());
         sensitiveTermsField.setText(locked ? service.getResolution().sensitiveTerms()
             : settings.getSensitiveTerms().replaceAll("[\\r\\n]+", ", "));
+        removeSqlComments.setSelection(service.getResolution().removesSqlComments());
         sendSchema.setSelection(settings.isSendSchema());
         insecureLoopback.setSelection(settings.isAllowInsecureLoopback());
         systemPromptField.setText(settings.getSystemPrompt());
@@ -324,9 +462,11 @@ public class AiPreferencePage extends PreferencePage implements IWorkbenchPrefer
 
         endpointField.setEnabled(!locked);
         modelField.setEnabled(!locked);
+        contextSpinner.setEnabled(!locked);
         timeoutSpinner.setEnabled(!locked);
         turnsSpinner.setEnabled(!locked);
         sensitiveTermsField.setEnabled(!locked);
+        removeSqlComments.setEnabled(!locked);
         sendSchema.setEnabled(!locked);
         insecureLoopback.setEnabled(!locked);
         systemPromptField.setEnabled(!locked);
@@ -423,9 +563,12 @@ public class AiPreferencePage extends PreferencePage implements IWorkbenchPrefer
         if (!locked) {
             settings.setEndpoint(endpointField.getText());
             settings.setModel(modelField.getText());
+            settings.setContextTokens(contextSpinner.getSelection());
+            settings.setModels(models);
             settings.setTimeoutMs(timeoutSpinner.getSelection());
             settings.setChatMaxTurns(turnsSpinner.getSelection());
             settings.setSensitiveTerms(sensitiveTermsField.getText());
+            settings.setRemoveSqlComments(removeSqlComments.getSelection());
             settings.setSendSchema(sendSchema.getSelection());
             settings.setAllowInsecureLoopback(insecureLoopback.getSelection());
             settings.setSystemPrompt(systemPromptField.getText());
@@ -470,8 +613,12 @@ public class AiPreferencePage extends PreferencePage implements IWorkbenchPrefer
         endpointField.setText("");
         modelField.setText("");
         timeoutSpinner.setSelection(120_000);
-        turnsSpinner.setSelection(12);
+        turnsSpinner.setSelection(0);
+        contextSpinner.setSelection(AiSettings.DEFAULT_CONTEXT_TOKENS);
+        models.clear();
+        refreshModelList(-1);
         sensitiveTermsField.setText("");
+        removeSqlComments.setSelection(true);
         sendSchema.setSelection(true);
         insecureLoopback.setSelection(false);
         systemPromptField.setText("");

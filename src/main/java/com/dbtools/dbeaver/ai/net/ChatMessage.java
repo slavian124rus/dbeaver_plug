@@ -9,10 +9,18 @@ public final class ChatMessage {
 
     private final String role;
     private final String content;
+    private final String agentName;
+    private final long estimatedTokens;
 
     public ChatMessage(String role, String content) {
+        this(role, content, "");
+    }
+
+    public ChatMessage(String role, String content, String agentName) {
         this.role = role;
         this.content = content == null ? "" : content;
+        this.agentName = agentName;
+        this.estimatedTokens = ChatContext.estimate(this.content) + 6;
     }
 
     public static ChatMessage system(String content) {
@@ -33,5 +41,13 @@ public final class ChatMessage {
 
     public String getContent() {
         return content;
+    }
+
+    public String getAgentName() {
+        return agentName;
+    }
+
+    long estimatedTokens() {
+        return estimatedTokens;
     }
 }
